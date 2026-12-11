@@ -31,7 +31,11 @@ final class KokoroPlayer {
     /// with RMS energy (`min(1.0, rms * 5.0)`, matching the desktop scaling)
     /// at ~20Hz, then `onAmplitude(0.0)` and `onFinish()` once done.
     func play(samples: [Float], sampleRate: Int, onAmplitude: @escaping (Double) -> Void, onFinish: @escaping () -> Void) {
-        stop()
+        // Supersede any buffer already playing without running its onFinish.
+        // Calling that callback here re-enters play() from the previous
+        // sentence chain and then this call overwrites the new buffer.
+        halt(notify: false)
+        finished = false
         guard !samples.isEmpty else {
             onAmplitude(0.0)
             onFinish()
@@ -74,9 +78,21 @@ final class KokoroPlayer {
     }
 
     func stop() {
+        halt(notify: true)
+    }
+
+    private func halt(notify: Bool) {
         guard !finished else { return }
         playerNode.stop()
-        finish()
+        if notify {
+            finish()
+        } else {
+            finished = true
+            amplitudeTimer?.invalidate()
+            amplitudeTimer = nil
+            onAmplitude = nil
+            onFinish = nil
+        }
     }
 
     private func tick() {

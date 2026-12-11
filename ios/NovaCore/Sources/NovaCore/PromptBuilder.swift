@@ -39,8 +39,8 @@ public struct PromptBuilder {
 
     public static func defaultBasePrompt(childName: String, avatarName: String = "Nova") -> String {
         defaultBasePromptTemplate
-            .replacingOccurrences(of: "{child_name}", with: childName)
-            .replacingOccurrences(of: "{avatar_name}", with: avatarName)
+            .replacingOccurrences(of: "{child_name}", with: promptField(childName))
+            .replacingOccurrences(of: "{avatar_name}", with: promptField(avatarName, limit: 40))
     }
 
     public func build() -> String {
@@ -71,16 +71,17 @@ public struct PromptBuilder {
     /// relative to today, and the block opens with today's date.
     static func formatMemoryBlock(_ memory: ChildMemory, today: Date = Date()) -> String {
         let profile = memory.profile
+        let name = promptField(profile.name)
         let ageStr = profile.age.map { " (age \($0))" } ?? ""
         var lines = [
             "Today is \(todayContext(today)).",
-            "Memory about \(profile.name)\(ageStr):",
+            "Memory about \(name)\(ageStr):",
         ]
 
         let recentTopics = memory.topics.sorted { $0.lastMentioned > $1.lastMentioned }.prefix(5)
         if !recentTopics.isEmpty {
             let joined = recentTopics
-                .map { "\($0.keyword) (\(humanizeSince($0.lastMentioned, today: today)))" }
+                .map { "\(promptField($0.keyword)) (\(humanizeSince($0.lastMentioned, today: today)))" }
                 .joined(separator: ", ")
             lines.append("- Recent topics of interest: \(joined)")
         }
@@ -89,7 +90,7 @@ public struct PromptBuilder {
         let topProblems = unresolved.sorted { $0.timesSeen > $1.timesSeen }.prefix(3)
         if !topProblems.isEmpty {
             let details = topProblems
-                .map { "\($0.type) (e.g. '\($0.example)' → '\($0.correction)', came up \(humanizeSince($0.lastSeen, today: today)))" }
+                .map { "\(promptField($0.type)) (e.g. '\(promptField($0.example, limit: 120))' → '\(promptField($0.correction, limit: 120))', came up \(humanizeSince($0.lastSeen, today: today)))" }
                 .joined(separator: "; ")
             lines.append("- Known language challenges: \(details)")
         }
@@ -108,17 +109,32 @@ public struct PromptBuilder {
 
         var hints: [String] = []
         if let newest = recentTopics.first {
-            hints.append("ask about \(newest.keyword)")
+            hints.append("ask about \(promptField(newest.keyword))")
         }
         if let worst = topProblems.first {
-            hints.append("practise \(worst.type) with a fun example")
+            hints.append("practise \(promptField(worst.type)) with a fun example")
         }
         if !hints.isEmpty {
-            lines.append("- If \(profile.name) is quiet, you can: " + hints.joined(separator: ", or ") + ".")
+            lines.append("- If \(name) is quiet, you can: " + hints.joined(separator: ", or ") + ".")
         }
 
         return lines.joined(separator: "\n")
     }
+}
+
+/// One line, no braces, capped. Names and remembered topics are pasted
+/// into the system prompt; a newline or `{placeholder}` must not become
+/// another instruction.
+public func promptField(_ value: String, limit: Int = 80) -> String {
+    let flat = value
+        .replacingOccurrences(of: "\r\n", with: " ")
+        .replacingOccurrences(of: "\n", with: " ")
+        .replacingOccurrences(of: "\r", with: " ")
+        .replacingOccurrences(of: "{", with: "(")
+        .replacingOccurrences(of: "}", with: ")")
+    let trimmed = flat.trimmingCharacters(in: .whitespacesAndNewlines)
+    guard trimmed.count > limit else { return trimmed }
+    return String(trimmed.prefix(limit))
 }
 
 private extension DateFormatter {

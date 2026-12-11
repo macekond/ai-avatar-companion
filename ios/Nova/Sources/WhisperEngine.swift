@@ -1,4 +1,5 @@
 import Foundation
+import NovaCore
 import whisper
 
 /// Wraps whisper.cpp (Phase 0 Spike 1 / Phase 3 of the iOS port plan) —
@@ -6,9 +7,10 @@ import whisper
 /// inference both block the calling thread (mirrors whisper.cpp's own C API,
 /// which is synchronous), so callers must dispatch off the main actor.
 // whisper_full is a blocking C call meant to run off the main actor; @unchecked
-// because OpaquePointer isn't Sendable-checked. Safe as long as callers don't
-// invoke transcribe() concurrently on the same instance — true today since
-// NovaWebSocketServer only ever has one active WKWebView client at a time.
+// because OpaquePointer isn't Sendable-checked. The context is not reentrant,
+// so transcribe() takes `transcribeLock` for the whole call. A barge-in that
+// starts a second recording while the first whisper_full is still running
+// waits instead of racing the same context.
 final class WhisperEngine: @unchecked Sendable {
     enum EngineError: Error {
         case modelLoadFailed
@@ -16,6 +18,7 @@ final class WhisperEngine: @unchecked Sendable {
     }
 
     private let context: OpaquePointer
+    private let transcribeLock = NSLock()
 
     /// `modelPath` is a ggml-format `.bin` file (e.g. `ggml-small.bin`) —
     /// not bundled (Phase 9: on-demand download, same as the desktop app's
@@ -48,6 +51,9 @@ final class WhisperEngine: @unchecked Sendable {
     /// in app/pipeline/stt.py, including its confidence-filter gate.
     /// `language` is an ISO code ("en"/"ja") or nil for auto-detect.
     func transcribe(samples: [Float], language: String?) throws -> String {
+        transcribeLock.lock()
+        defer { transcribeLock.unlock() }
+        let samples = Array(samples.prefix(STTConstants.maxSampleCount))
         func runFull(languagePointer: UnsafePointer<CChar>?) throws -> String {
             var params = whisper_full_default_params(WHISPER_SAMPLING_GREEDY)
             params.print_progress = false

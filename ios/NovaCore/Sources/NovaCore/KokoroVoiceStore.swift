@@ -31,6 +31,8 @@ public struct KokoroVoiceStore {
         guard tokenCount >= 0, tokenCount < maxLength else { throw StoreError.indexOutOfRange }
         let sliceSize = dim1 * styleWidth
         let start = tokenCount * sliceSize
-        return Array(array.data[start..<(start + sliceSize)])
+        let end = start + sliceSize
+        guard sliceSize > 0, end <= array.data.count else { throw StoreError.indexOutOfRange }
+        return Array(array.data[start..<end])
     }
 }

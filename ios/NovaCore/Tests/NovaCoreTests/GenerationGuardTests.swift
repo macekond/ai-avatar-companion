@@ -49,3 +49,36 @@ final class GenerationGuardTests: XCTestCase {
         XCTAssertTrue(applied)
     }
 }
+
+/// Barge-in, profile switch, and disconnect must drop a turn that was
+/// already handed to speech-to-text or the model. A completion of that
+/// turn must not speak or write memory. The next capture is a new turn.
+final class TurnTrackerTests: XCTestCase {
+    func test_bargeIn_dropsTheTurnThatWasAlreadyCaptured() {
+        let tracker = TurnTracker()
+        let token = tracker.capture()
+        tracker.invalidate(.bargeIn)
+        var spoke = false
+        tracker.commit(token) { spoke = true }
+        XCTAssertFalse(spoke)
+    }
+
+    func test_captureAfterBargeIn_isANewTurn() {
+        let tracker = TurnTracker()
+        _ = tracker.capture()
+        tracker.invalidate(.bargeIn)
+        let token = tracker.capture()
+        var spoke = false
+        tracker.commit(token) { spoke = true }
+        XCTAssertTrue(spoke)
+    }
+
+    func test_profileSwitchAndDisconnect_invalidateTheCapturedTurn() {
+        for reason in [TurnInvalidation.profileSwitch, .disconnect] {
+            let tracker = TurnTracker()
+            let token = tracker.capture()
+            tracker.invalidate(reason)
+            XCTAssertFalse(tracker.isCurrent(token))
+        }
+    }
+}

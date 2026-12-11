@@ -27,6 +27,21 @@ final class ModelSpecTests: XCTestCase {
             XCTAssertNotNil(spec.url)
         }
     }
+
+    func test_undersizedFile_isDownloadedAgain() {
+        let specs = [
+            ModelSpec(filename: "llm.gguf", urlString: "https://example.com/llm.gguf", minimumBytes: 1_000_000_000),
+        ]
+        let needed = modelsNeedingDownload(specs, existingSizes: ["llm.gguf": 1_200])
+        XCTAssertEqual(needed.map(\.filename), ["llm.gguf"])
+    }
+
+    func test_fileAtMinimumSize_isKept() {
+        let specs = [
+            ModelSpec(filename: "llm.gguf", urlString: "https://example.com/llm.gguf", minimumBytes: 1_000),
+        ]
+        XCTAssertTrue(modelsNeedingDownload(specs, existingSizes: ["llm.gguf": 1_000]).isEmpty)
+    }
 }
 
 // Per-file, not averaged across files: averaging weighted a 1 KB config the

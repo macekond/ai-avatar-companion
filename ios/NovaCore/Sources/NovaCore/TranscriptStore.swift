@@ -58,8 +58,18 @@ public final class TranscriptStore {
             handle.seekToEndOfFile()
             handle.write(line)
         } else {
-            try? line.write(to: path)
+            try? line.write(to: path, options: .novaProfile)
         }
+        protectTranscriptFile()
+    }
+
+    private func protectTranscriptFile() {
+        #if os(iOS)
+        try? FileManager.default.setAttributes(
+            [.protectionKey: FileProtectionType.complete],
+            ofItemAtPath: path.path
+        )
+        #endif
     }
 
     // MARK: Reading

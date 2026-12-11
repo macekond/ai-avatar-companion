@@ -15,7 +15,9 @@
 #include "njd_set_unvoiced_vowel.h"
 #include "njd_set_long_vowel.h"
 
+#include <cstring>
 #include <string>
+#include <vector>
 
 namespace {
 struct NovaOpenJTalkEngine {
@@ -56,9 +58,20 @@ int nova_openjtalk_analyze(
     if (!handle) return -1;
     auto *engine = static_cast<NovaOpenJTalkEngine *>(handle);
 
-    char buff[8192];
-    text2mecab(buff, text);
-    if (!Mecab_analysis(&engine->mecab, buff)) return -2;
+    // text2mecab writes with no length argument. ASCII expands to fullwidth
+    // UTF-8 (1 byte -> 3), so the output buffer is 4x the input, on the heap.
+    // Cap the input so a huge replay string can't force an unbounded alloc
+    // or walk off the 1024-byte feature buffers inside open_jtalk.
+    const size_t inputLen = std::strlen(text);
+    const size_t capIn = 4096;
+    size_t useLen = inputLen < capIn ? inputLen : capIn;
+    while (useLen > 0 && useLen < inputLen && (static_cast<unsigned char>(text[useLen]) & 0xC0) == 0x80) {
+        useLen--;
+    }
+    std::string clipped(text, useLen);
+    std::vector<char> buff(useLen * 4 + 1);
+    text2mecab(buff.data(), clipped.c_str());
+    if (!Mecab_analysis(&engine->mecab, buff.data())) return -2;
 
     NJD njd;
     NJD_initialize(&njd);

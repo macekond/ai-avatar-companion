@@ -7,19 +7,38 @@ import Foundation
 public struct ModelSpec: Equatable {
     public let filename: String
     public let urlString: String
+    /// A file already on disk smaller than this is treated as missing.
+    /// Catches truncated downloads and the ~1 KB Hugging Face redirect body.
+    public let minimumBytes: Int64
+    /// A failed download of a required file fails setup. Optional files
+    /// (TTS weights the engine can fall back from) do not.
+    public let required: Bool
 
-    public init(filename: String, urlString: String) {
+    public init(filename: String, urlString: String, minimumBytes: Int64 = 1, required: Bool = true) {
         self.filename = filename
         self.urlString = urlString
+        self.minimumBytes = minimumBytes
+        self.required = required
     }
 
     public var url: URL? { URL(string: urlString) }
 }
 
 /// Returns the specs whose filename isn't in `existingFiles` — pure/testable
-/// without touching the real filesystem or network.
+/// without touching the real filesystem or network. Names in the set are
+/// treated as complete (unknown size).
 public func modelsNeedingDownload(_ specs: [ModelSpec], existingFiles: Set<String>) -> [ModelSpec] {
-    specs.filter { !existingFiles.contains($0.filename) }
+    let sizes = Dictionary(uniqueKeysWithValues: existingFiles.map { ($0, Int64.max) })
+    return modelsNeedingDownload(specs, existingSizes: sizes)
+}
+
+/// Same as the set overload, but a present file smaller than `minimumBytes`
+/// is downloaded again.
+public func modelsNeedingDownload(_ specs: [ModelSpec], existingSizes: [String: Int64]) -> [ModelSpec] {
+    specs.filter { spec in
+        guard let size = existingSizes[spec.filename] else { return true }
+        return size < spec.minimumBytes
+    }
 }
 
 /// Progress of the one file currently downloading, for the setup overlay.

@@ -115,16 +115,20 @@ public final class NovaWebSocketServer: ObservableObject {
     /// object-identity check `app/server.py`'s `_apply_extracted_memory`
     /// uses for the same "async work outliving its validity window"
     /// problem (see `_swap_profile`'s doc comment in the root CLAUDE.md).
-    /// Advanced on every profile change; a stale token's `speakSentences`
-    /// call becomes a silent no-op instead of speaking/displaying an old
-    /// profile's reply under the new profile's session.
-    private var generationGuards: [ObjectIdentifier: GenerationGuard] = [:]
-    private func generationGuard(for connection: NWConnection) -> GenerationGuard {
+    /// Invalidated on barge-in, profile change, and disconnect. A stale
+    /// token's speech pump and memory write become no-ops instead of
+    /// speaking an old profile's reply under the new session.
+    private var turnTrackers: [ObjectIdentifier: TurnTracker] = [:]
+    /// Tracker for a connection that is still in `connections`. A completion
+    /// that runs after `drop` must not create a fresh tracker at generation 0,
+    /// or a token captured at 0 matches again and the stale reply speaks.
+    private func turnTracker(for connection: NWConnection) -> TurnTracker? {
         let id = ObjectIdentifier(connection)
-        if let existing = generationGuards[id] { return existing }
-        let newGuard = GenerationGuard()
-        generationGuards[id] = newGuard
-        return newGuard
+        guard connections[id] != nil else { return nil }
+        if let existing = turnTrackers[id] { return existing }
+        let tracker = TurnTracker()
+        turnTrackers[id] = tracker
+        return tracker
     }
 
     private static func profilesDir() -> URL {
@@ -162,10 +166,31 @@ public final class NovaWebSocketServer: ObservableObject {
     /// Japanese); it replaced an English-only SmolLM2-135M placeholder saved
     /// as "llm.gguf", hence the new filename (see `removeStaleModelFile`).
     private static let modelSpecs = [
-        ModelSpec(filename: "ggml-small.bin", urlString: "https://huggingface.co/ggerganov/whisper.cpp/resolve/main/ggml-small.bin"),
-        ModelSpec(filename: "llm-qwen2.5-1.5b-instruct-q4_k_m.gguf", urlString: "https://huggingface.co/Qwen/Qwen2.5-1.5B-Instruct-GGUF/resolve/main/qwen2.5-1.5b-instruct-q4_k_m.gguf"),
-        ModelSpec(filename: "kokoro-v1.0.onnx", urlString: "https://github.com/thewh1teagle/kokoro-onnx/releases/download/model-files-v1.0/kokoro-v1.0.onnx"),
-        ModelSpec(filename: "voices-v1.0.bin", urlString: "https://github.com/thewh1teagle/kokoro-onnx/releases/download/model-files-v1.0/voices-v1.0.bin"),
+        ModelSpec(
+            filename: "ggml-small.bin",
+            urlString: "https://huggingface.co/ggerganov/whisper.cpp/resolve/main/ggml-small.bin",
+            minimumBytes: 430_000_000
+        ),
+        ModelSpec(
+            filename: "llm-qwen2.5-1.5b-instruct-q4_k_m.gguf",
+            urlString: "https://huggingface.co/Qwen/Qwen2.5-1.5B-Instruct-GGUF/resolve/main/qwen2.5-1.5b-instruct-q4_k_m.gguf",
+            minimumBytes: 1_000_000_000
+        ),
+        // TTS weights are optional: without espeak-ng-data / the open_jtalk
+        // dictionary the engines fall back to the system voice, and a failed
+        // download of these must not block speech-to-text and the LLM.
+        ModelSpec(
+            filename: "kokoro-v1.0.onnx",
+            urlString: "https://github.com/thewh1teagle/kokoro-onnx/releases/download/model-files-v1.0/kokoro-v1.0.onnx",
+            minimumBytes: 290_000_000,
+            required: false
+        ),
+        ModelSpec(
+            filename: "voices-v1.0.bin",
+            urlString: "https://github.com/thewh1teagle/kokoro-onnx/releases/download/model-files-v1.0/voices-v1.0.bin",
+            minimumBytes: 25_000_000,
+            required: false
+        ),
         // ljspeech: trained on the public-domain LJSpeech dataset (per its
         // Hugging Face MODEL_CARD) — NOT fine-tuned from lessac, unlike
         // several other rhasspy/piper-voices English voices (amy, joe,
@@ -176,8 +201,18 @@ public final class NovaWebSocketServer: ObservableObject {
         // for this iOS wiring would quietly reintroduce that same problem.
         // ljspeech/norman/kristin (LibriVox, public domain) are all safe
         // alternatives; ljspeech was chosen arbitrarily among those three.
-        ModelSpec(filename: "piper-en.onnx", urlString: "https://huggingface.co/rhasspy/piper-voices/resolve/main/en/en_US/ljspeech/medium/en_US-ljspeech-medium.onnx"),
-        ModelSpec(filename: "piper-en.onnx.json", urlString: "https://huggingface.co/rhasspy/piper-voices/resolve/main/en/en_US/ljspeech/medium/en_US-ljspeech-medium.onnx.json"),
+        ModelSpec(
+            filename: "piper-en.onnx",
+            urlString: "https://huggingface.co/rhasspy/piper-voices/resolve/main/en/en_US/ljspeech/medium/en_US-ljspeech-medium.onnx",
+            minimumBytes: 55_000_000,
+            required: false
+        ),
+        ModelSpec(
+            filename: "piper-en.onnx.json",
+            urlString: "https://huggingface.co/rhasspy/piper-voices/resolve/main/en/en_US/ljspeech/medium/en_US-ljspeech-medium.onnx.json",
+            minimumBytes: 1_000,
+            required: false
+        ),
     ]
     private var setupPhase = "ready"
 
@@ -214,11 +249,21 @@ public final class NovaWebSocketServer: ObservableObject {
     /// project's current language mode, but is a real bug regardless).
     private static nonisolated let kokoroVoiceName = "jf_alpha"
 
-    /// Set by `stopSpeak` (barge-in) so `speakSentences`'s recursion stops
-    /// dead instead of continuing to the next sentence — stopping the active
-    /// engine alone only cancels the *current* utterance; its onFinish
-    /// callback still fires and would otherwise keep the reply going.
+    /// Set by `stopSpeak` (barge-in) so the speech pump stops instead of
+    /// continuing to the next sentence. Stopping the active engine alone
+    /// only cancels the current utterance; its onFinish still fires.
     private var speechInterrupted = false
+    private struct SpeechItem {
+        let text: String
+        let language: String
+        let token: GenerationGuard.Token
+        let connection: NWConnection
+    }
+    private var speechQueue: [SpeechItem] = []
+    private var speechPumpActive = false
+    /// Token whose reply currently owns the speaking state. A stale
+    /// utterance's onFinish must not move a newer turn back to idle.
+    private var speakingToken: GenerationGuard.Token?
 
     /// Port of `app/appearance.py`'s `AppearanceStore` — resolves the
     /// current avatar's appearance description (curated for the two
@@ -427,7 +472,13 @@ public final class NovaWebSocketServer: ObservableObject {
 
     public func start() throws {
         Self.removeStaleModelFile()
-        try recorder.start()
+        // A denied microphone must not skip the listener. The page's only
+        // channel is this socket; permission is requested again on ptt.
+        do {
+            try recorder.start()
+        } catch {
+            Diagnostics.log("mic_start_failed", ["reason": String(describing: error)])
+        }
         setupPhase = "loading_models"
         Task {
             await loadAvailableEngines()
@@ -499,9 +550,13 @@ public final class NovaWebSocketServer: ObservableObject {
         // codebase's other invariants (GenerationGuard, the delete-tombstone
         // pattern) exist to prevent elsewhere.
         let id = ObjectIdentifier(connection)
+        turnTrackers[id]?.invalidate(.disconnect)
+        turnTrackers.removeValue(forKey: id)
+        // The mic is process-wide. A reload mid-hold used to leave
+        // isCapturing true and append samples until the next press.
+        _ = recorder.pttStop()
         connections.removeValue(forKey: id)
         stateMachines.removeValue(forKey: id)
-        generationGuards.removeValue(forKey: id)
         memoryManagers.removeValue(forKey: id)
         memories.removeValue(forKey: id)
         transcriptStores.removeValue(forKey: id)
@@ -613,14 +668,20 @@ public final class NovaWebSocketServer: ObservableObject {
             machine.pttStop(hasAudio: hasAudio)
             if hasAudio, let engine = whisperEngine {
                 transcribeAndContinue(samples: samples, engine: engine, connection: connection)
-            } else if !hasAudio {
+            } else if hasAudio {
+                // Audio arrived but whisper isn't loaded. Leaving the machine
+                // in thinking wedges the talk button.
+                speakNapping(for: connection)
+            } else {
                 // Too little audio to even attempt STT — same "didn't catch
                 // that" feedback as an empty transcript, so the talk button
                 // never dies from a too-short tap (C3).
                 speakDidntCatch(for: connection)
             }
         case .stopSpeak:
+            turnTracker(for: connection)?.invalidate(.bargeIn)
             speechInterrupted = true
+            speechQueue.removeAll()
             ttsEngine.stop()
             kokoroPlayer.stop()
             piperPlayer.stop()
@@ -672,7 +733,7 @@ public final class NovaWebSocketServer: ObservableObject {
             if languageChanged {
                 // Old-language history pulls a small model straight back to that language.
                 conversationHistories.removeValue(forKey: id)
-                generationGuard(for: connection).advance()
+                turnTracker(for: connection)?.invalidate(.profileSwitch)
                 // A reply dropped by the guard never reaches finishSpeaking, so leave speaking here or the session wedges.
                 speechInterrupted = true
                 ttsEngine.stop()
@@ -770,7 +831,7 @@ public final class NovaWebSocketServer: ObservableObject {
                     // inactive profile shouldn't wipe the greeting flag,
                     // conversation history, or in-flight generation for a
                     // completely different, still-active session.
-                    generationGuard(for: connection).advance()
+                    turnTracker(for: connection)?.invalidate(.profileSwitch)
                     hasGreeted.removeValue(forKey: id)
                     conversationHistories.removeValue(forKey: id)
                     machine = SessionStateMachine()
@@ -787,7 +848,14 @@ public final class NovaWebSocketServer: ObservableObject {
                         return
                     }
                     let nextManager = MemoryManager(profilesDir: Self.profilesDir(), slug: nextSlug)
-                    let fallback = nextManager.load() ?? ChildMemory(profile: ChildProfile(name: nextSlug))
+                    let fallback: ChildMemory
+                    if var loaded = nextManager.load() {
+                        nextManager.prune(&loaded)
+                        nextManager.save(loaded)
+                        fallback = loaded
+                    } else {
+                        fallback = ChildMemory(profile: ChildProfile(name: nextSlug))
+                    }
                     memoryManagers[id] = nextManager
                     memories[id] = fallback
                     send(.profiles(list: nextManager.listProfiles(), active: nextManager.slug, kids: kidsInfo(for: nextManager.listProfiles())), on: connection)
@@ -851,20 +919,21 @@ public final class NovaWebSocketServer: ObservableObject {
         }
 
         let id = ObjectIdentifier(connection)
-        generationGuard(for: connection).advance()
+        turnTracker(for: connection)?.invalidate(.profileSwitch)
         hasGreeted.removeValue(forKey: id)
         conversationHistories.removeValue(forKey: id)
 
         let memory: ChildMemory
-        if let existing = manager.load() {
+        if var existing = manager.load() {
+            manager.prune(&existing)
+            manager.save(existing)
             memory = existing
         } else {
             let displayName = rawSlug.trimmingCharacters(in: .whitespacesAndNewlines)
-            let resolvedLanguage = language ?? "en"
-            let resolvedLevel = level ?? Levels.defaultLevel(for: resolvedLanguage)
+            let selection = Levels.resolvedSelection(language: language, level: level)
             memory = ChildMemory(profile: ChildProfile(
-                name: displayName.isEmpty ? safeSlug : displayName,
-                language: resolvedLanguage, level: resolvedLevel
+                name: promptField(displayName.isEmpty ? safeSlug : displayName),
+                language: selection.language, level: selection.level
             ))
             manager.save(memory)
         }
@@ -887,12 +956,18 @@ public final class NovaWebSocketServer: ObservableObject {
     /// engine are available; otherwise stays in `.thinking` with no further
     /// progress, same as before whisper.cpp was wired in.
     private func transcribeAndContinue(samples: [Float], engine: WhisperEngine, connection: NWConnection) {
+        // Captured before the async gap. Barge-in, a profile switch, or a
+        // disconnect invalidates it, so this child's words can't land on
+        // another profile or a socket that has already gone away.
+        guard let token = turnTracker(for: connection)?.capture() else { return }
         let language = memories[ObjectIdentifier(connection)]?.profile.language ?? "en"
         Task.detached {
             let text = try? engine.transcribe(samples: samples, language: language)
             await MainActor.run { [weak self] in
                 guard let self else { return }
                 let id = ObjectIdentifier(connection)
+                guard self.connections[id] != nil else { return }
+                guard let tracker = self.turnTrackers[id], tracker.isCurrent(token) else { return }
                 var machine = self.stateMachines[id] ?? SessionStateMachine()
                 let trimmed = text?.trimmingCharacters(in: .whitespaces)
                 // Whisper emits annotations like "[Music]"/"(音楽)" on silence
@@ -902,15 +977,17 @@ public final class NovaWebSocketServer: ObservableObject {
                 machine.transcribed(hasText ? trimmed : nil)
                 self.stateMachines[id] = machine
                 if hasText, let trimmed {
-                    let textHtml = furiganaFormatter().annotateFor(trimmed, language: language)
+                    let textHtml = self.furiganaFormatter().annotateFor(trimmed, language: language)
                     self.send(.transcript(text: trimmed, textHtml: textHtml), on: connection)
                 }
                 self.send(.state(machine.state), on: connection)
 
                 if hasText, let trimmed, let llama = self.llamaEngine {
-                    self.replyAndContinue(userMessage: trimmed, engine: llama, connection: connection)
+                    self.replyAndContinue(userMessage: trimmed, engine: llama, connection: connection, token: token)
                 } else if !hasText {
                     self.speakDidntCatch(for: connection)
+                } else {
+                    self.speakNapping(for: connection)
                 }
             }
         }
@@ -942,6 +1019,31 @@ public final class NovaWebSocketServer: ObservableObject {
         }
     }
 
+    /// The model or speech-to-text isn't available. Say so and return to idle
+    /// instead of leaving the session in `thinking`.
+    private func speakNapping(for connection: NWConnection) {
+        let id = ObjectIdentifier(connection)
+        let language = memories[id]?.profile.language ?? "en"
+        let text = systemText("napping", language: language, [:])
+        var machine = stateMachines[id] ?? SessionStateMachine()
+        machine.beginSpeaking()
+        stateMachines[id] = machine
+        send(.state(machine.state), on: connection)
+        let textHtml = furiganaFormatter().annotateFor(text, language: language)
+        send(.sentence(text: text, textHtml: textHtml), on: connection)
+        speechInterrupted = false
+        speak(text, language: language) { [weak self] amplitude in
+            self?.send(.amplitude(value: amplitude), on: connection)
+        } onFinish: { [weak self] in
+            guard let self else { return }
+            self.send(.amplitude(value: 0.0), on: connection)
+            var machine = self.stateMachines[id] ?? SessionStateMachine()
+            machine.finishSpeaking()
+            self.stateMachines[id] = machine
+            self.send(.state(machine.state), on: connection)
+        }
+    }
+
     /// Runs llama_decode off the main actor to get the full reply (segmented
     /// into sentences via NovaCore's SentenceSegmenter, inside LlamaEngine),
     /// then hands each sentence to `speakSentences` in turn — mirrors
@@ -949,17 +1051,24 @@ public final class NovaWebSocketServer: ObservableObject {
     /// app/pipeline/tts.py's speak_streaming: each sentence becomes both a
     /// `sentence` text message and real spoken audio with live amplitude,
     /// one at a time, exactly like the desktop app's per-sentence handoff.
-    private func replyAndContinue(userMessage: String, engine: LlamaEngine, connection: NWConnection) {
-        var machine = stateMachines[ObjectIdentifier(connection)] ?? SessionStateMachine()
+    private func replyAndContinue(userMessage: String, engine: LlamaEngine, connection: NWConnection, token: GenerationGuard.Token) {
+        let id = ObjectIdentifier(connection)
+        guard turnTrackers[id]?.isCurrent(token) == true else { return }
+        // This turn is accepted. A barge-in during generation sets the flag
+        // again and invalidates `token`; this assignment must not live in
+        // the completion, or it would undo that interrupt.
+        speechInterrupted = false
+        speakingToken = token
+        var machine = stateMachines[id] ?? SessionStateMachine()
         machine.beginSpeaking()
-        stateMachines[ObjectIdentifier(connection)] = machine
+        stateMachines[id] = machine
         send(.state(machine.state), on: connection)
 
-        let profile = memories[ObjectIdentifier(connection)]?.profile
+        let profile = memories[id]?.profile
         let language = profile?.language ?? "en"
         let basePrompt = PromptBuilder.defaultBasePrompt(childName: profile?.name ?? "friend")
         var builder = PromptBuilder(basePrompt: basePrompt, language: language, level: profile?.level ?? "A")
-        builder.memory = memories[ObjectIdentifier(connection)]
+        builder.memory = memories[id]
         builder.appearance = currentAppearance
         let systemPrompt = builder.build()
         // Port of app/pipeline/llm.py's rolling `_history`: prior exchanges
@@ -968,38 +1077,41 @@ public final class NovaWebSocketServer: ObservableObject {
         // Nova can refer back to what was just said instead of starting
         // fresh every single turn. Real chat-template messages, not a flat
         // string — see `buildChatMessages`/`LlamaBridge`.
-        let history = conversationHistories[ObjectIdentifier(connection)] ?? ConversationHistory()
-        let messages = buildChatMessages(systemPrompt: systemPrompt, history: history, userMessage: userMessage)
-        let generationToken = generationGuard(for: connection).currentToken()
+        let history = conversationHistories[id] ?? ConversationHistory()
+        let messages = trimChatMessages(buildChatMessages(systemPrompt: systemPrompt, history: history, userMessage: userMessage))
 
-        Task.detached {
-            // Genuinely safe despite the warning Swift 6 would raise here:
-            // `engine.generate` calls its `onSentence` closure synchronously,
-            // one call at a time, entirely within this same detached task
-            // before the function returns — there's no real concurrent
-            // access to `sentences`, just a mutable local captured by an
-            // `@escaping` (not `@Sendable`) closure that the compiler's
-            // conservative concurrency checker can't prove is single-threaded.
+        Task.detached { [weak self] in
             nonisolated(unsafe) var sentences: [String] = []
             do {
-                try engine.generate(messages: messages) { sentence in sentences.append(sentence) }
+                try engine.generate(messages: messages) { sentence in
+                    sentences.append(sentence)
+                    // Sync so the sentence is queued before generate returns.
+                    // The main actor is not waiting on this task yet, and
+                    // noteSentence does not take the llama lock.
+                    DispatchQueue.main.sync {
+                        MainActor.assumeIsolated {
+                            self?.noteSentence(sentence, language: language, connection: connection, token: token)
+                        }
+                    }
+                }
             } catch {
                 Diagnostics.log("llm_generation_failed", ["caller": "reply"])
             }
+            let produced = sentences
             await MainActor.run { [weak self] in
                 guard let self else { return }
-                self.generationGuard(for: connection).apply(generationToken) {
-                    self.speechInterrupted = false
-                    self.speakSentences(sentences, index: 0, language: language, connection: connection)
-                    let turnId = self.recordTurn(transcript: userMessage, replySentences: sentences, language: language, connection: connection)
-                    self.extractMemory(transcript: userMessage, replySentences: sentences, engine: engine, language: language, connection: connection, token: generationToken, turnId: turnId)
-                    if !sentences.isEmpty {
-                        let id = ObjectIdentifier(connection)
-                        var history = self.conversationHistories[id] ?? ConversationHistory()
-                        history.append(you: userMessage, nova: sentences.joined(separator: " "))
-                        self.conversationHistories[id] = history
-                    }
+                guard self.connections[id] != nil else { return }
+                guard let tracker = self.turnTrackers[id], tracker.isCurrent(token), !self.speechInterrupted else { return }
+                if produced.isEmpty {
+                    self.speakNapping(for: connection)
+                    return
                 }
+                let turnId = self.recordTurn(transcript: userMessage, replySentences: produced, language: language, connection: connection)
+                self.extractMemory(transcript: userMessage, replySentences: produced, engine: engine, language: language, connection: connection, token: token, turnId: turnId)
+                var history = self.conversationHistories[id] ?? ConversationHistory()
+                history.append(you: userMessage, nova: produced.joined(separator: " "))
+                self.conversationHistories[id] = history
+                self.finishSpeechIfDrained(token: token, connection: connection)
             }
         }
     }
@@ -1056,7 +1168,8 @@ public final class NovaWebSocketServer: ObservableObject {
                 // not just the token captured before the reply's own
                 // generation, though `replyAndContinue`'s caller already
                 // guarded that outer gap.
-                self.generationGuard(for: connection).apply(token) {
+                guard let tracker = self.turnTrackers[ObjectIdentifier(connection)] else { return }
+                tracker.commit(token) {
                     let id = ObjectIdentifier(connection)
                     guard let manager = self.memoryManagers[id], var memory = self.memories[id] else { return }
                     if let topic = result.topic {
@@ -1075,6 +1188,7 @@ public final class NovaWebSocketServer: ObservableObject {
                             store.appendCorrection(id: turnId, kind: problem.type, wrong: problem.example, right: problem.correction)
                         }
                     }
+                    manager.prune(&memory)
                     self.memories[id] = memory
                     manager.save(memory)
                 }
@@ -1094,12 +1208,13 @@ public final class NovaWebSocketServer: ObservableObject {
         let ageNote = ageSuffix(profile.age, language: language)
         let text: String
         let hasTalkedBefore = !(memories[id]?.topics.isEmpty ?? true) || (convTurnIds[id] ?? 0) > 0
+        let spokenName = promptField(profile.name)
         if !hasTalkedBefore {
-            text = systemText("greeting_new", language: language, ["name": profile.name, "avatar": "Nova"])
+            text = systemText("greeting_new", language: language, ["name": spokenName, "avatar": "Nova"])
         } else if let recentTopic = memories[id]?.topics.max(by: { $0.lastMentioned < $1.lastMentioned })?.keyword {
-            text = systemText("greeting_returning_topic", language: language, ["name": profile.name, "age_suffix": ageNote, "topic": recentTopic])
+            text = systemText("greeting_returning_topic", language: language, ["name": spokenName, "age_suffix": ageNote, "topic": promptField(recentTopic)])
         } else {
-            text = systemText("greeting_returning", language: language, ["name": profile.name, "age_suffix": ageNote])
+            text = systemText("greeting_returning", language: language, ["name": spokenName, "age_suffix": ageNote])
         }
         // Nova-only turn (you: "") so the greeting shows in the Conversation
         // panel and survives reconnect via TranscriptStore, same as any other
@@ -1137,29 +1252,66 @@ public final class NovaWebSocketServer: ObservableObject {
         }
     }
 
-    /// Speaks `sentences[index...]` one at a time via `ttsEngine`, sending
-    /// the text as a `sentence` message right before each one starts and
-    /// streaming `amplitude` messages while it plays (drives the avatar's
-    /// lip-sync in ui/src/main.js, same wire shape as the desktop app).
-    /// Recurses to the next sentence on finish; transitions to `.idle` once
-    /// all sentences have been spoken (or the barge-in path via
-    /// `stopSpeak`/`ttsEngine.stop()` cut it short).
-    private func speakSentences(_ sentences: [String], index: Int, language: String, connection: NWConnection) {
-        guard !speechInterrupted, index < sentences.count else {
-            let id = ObjectIdentifier(connection)
-            var machine = stateMachines[id] ?? SessionStateMachine()
-            machine.finishSpeaking()
-            stateMachines[id] = machine
-            send(.state(machine.state), on: connection)
+    /// Queues one sentence for playback as soon as the model emits it.
+    private func noteSentence(_ text: String, language: String, connection: NWConnection, token: GenerationGuard.Token) {
+        let id = ObjectIdentifier(connection)
+        guard turnTrackers[id]?.isCurrent(token) == true, !speechInterrupted else { return }
+        speechQueue.append(SpeechItem(text: text, language: language, token: token, connection: connection))
+        pumpSpeech()
+    }
+
+    /// Speaks the queued sentences one at a time. A stale token is dropped
+    /// so a barge-in or a newer turn is not talked over.
+    private func pumpSpeech() {
+        guard !speechPumpActive else { return }
+        while let head = speechQueue.first {
+            let id = ObjectIdentifier(head.connection)
+            let live = turnTrackers[id]?.isCurrent(head.token) == true && !speechInterrupted
+            guard live else {
+                speechQueue.removeFirst()
+                continue
+            }
+            speechQueue.removeFirst()
+            speechPumpActive = true
+            let textHtml = furiganaFormatter().annotateFor(head.text, language: head.language)
+            send(.sentence(text: head.text, textHtml: textHtml), on: head.connection)
+            let token = head.token
+            let connection = head.connection
+            speak(head.text, language: head.language) { [weak self] amplitude in
+                self?.send(.amplitude(value: amplitude), on: connection)
+            } onFinish: { [weak self] in
+                guard let self else { return }
+                self.speechPumpActive = false
+                self.send(.amplitude(value: 0.0), on: connection)
+                if self.turnTrackers[id]?.isCurrent(token) != true || self.speechInterrupted {
+                    self.speechQueue.removeAll { $0.token == token }
+                }
+                if self.speechQueue.isEmpty {
+                    self.finishSpeaking(token: token, connection: connection)
+                } else {
+                    self.pumpSpeech()
+                }
+            } shouldPlay: { [weak self] in
+                guard let self else { return false }
+                return self.turnTrackers[id]?.isCurrent(token) == true && !self.speechInterrupted
+            }
             return
         }
-        let textHtml = furiganaFormatter().annotateFor(sentences[index], language: language)
-        send(.sentence(text: sentences[index], textHtml: textHtml), on: connection)
-        speak(sentences[index], language: language) { [weak self] amplitude in
-            self?.send(.amplitude(value: amplitude), on: connection)
-        } onFinish: { [weak self] in
-            self?.speakSentences(sentences, index: index + 1, language: language, connection: connection)
-        }
+    }
+
+    private func finishSpeaking(token: GenerationGuard.Token, connection: NWConnection) {
+        guard speakingToken == token else { return }
+        let id = ObjectIdentifier(connection)
+        var machine = stateMachines[id] ?? SessionStateMachine()
+        machine.finishSpeaking()
+        stateMachines[id] = machine
+        send(.state(machine.state), on: connection)
+        speakingToken = nil
+    }
+
+    private func finishSpeechIfDrained(token: GenerationGuard.Token, connection: NWConnection) {
+        guard !speechPumpActive, speechQueue.isEmpty else { return }
+        finishSpeaking(token: token, connection: connection)
     }
 
     /// Builds the hiragana reading open_jtalk's morpheme analysis produces
@@ -1194,7 +1346,13 @@ public final class NovaWebSocketServer: ObservableObject {
     /// either path (missing files, a throw, empty output) falls back to
     /// `ttsEngine` (`AVSpeechSynthesizer`), mirroring the "never hard-fail"
     /// guarantee `_SystemTTSBackend` provides on desktop.
-    private func speak(_ text: String, language: String, onAmplitude: @escaping (Double) -> Void, onFinish: @escaping () -> Void) {
+    private func speak(
+        _ text: String,
+        language: String,
+        onAmplitude: @escaping (Double) -> Void,
+        onFinish: @escaping () -> Void,
+        shouldPlay: @escaping @MainActor () -> Bool = { true }
+    ) {
         if language == "ja", let kokoroEngine, let kokoroVoiceStore, !(morphemeAnalyzer is UnavailableMorphemeAnalyzer) {
             // Captured here (synchronously, still on the main actor) rather
             // than read inside the detached task — see japaneseReading's doc
@@ -1211,10 +1369,12 @@ public final class NovaWebSocketServer: ObservableObject {
                     let (samples, elapsedMs) = try Diagnostics.measureMs { try kokoroEngine.synthesize(phonemes: phonemes, style: style) }
                     Diagnostics.log("tts_latency", ["engine": "kokoro", "ms": String(elapsedMs), "memory_mb": String(Diagnostics.memoryFootprintMB())])
                     await MainActor.run {
+                        guard shouldPlay() else { onFinish(); return }
                         self.kokoroPlayer.play(samples: samples, sampleRate: KokoroEngine.sampleRate, onAmplitude: onAmplitude, onFinish: onFinish)
                     }
                 } catch {
                     await MainActor.run {
+                        guard shouldPlay() else { onFinish(); return }
                         self.ttsEngine.speak(text, language: language, onAmplitude: onAmplitude, onFinish: onFinish)
                     }
                 }
@@ -1234,16 +1394,19 @@ public final class NovaWebSocketServer: ObservableObject {
                     let (samples, elapsedMs) = try Diagnostics.measureMs { try piperEngine.synthesize(phonemeIds: ids, config: piperConfig) }
                     Diagnostics.log("tts_latency", ["engine": "piper", "ms": String(elapsedMs), "memory_mb": String(Diagnostics.memoryFootprintMB())])
                     await MainActor.run {
+                        guard shouldPlay() else { onFinish(); return }
                         self.piperPlayer.play(samples: samples, sampleRate: piperConfig.sampleRate, onAmplitude: onAmplitude, onFinish: onFinish)
                     }
                 } catch {
                     await MainActor.run {
+                        guard shouldPlay() else { onFinish(); return }
                         self.ttsEngine.speak(text, language: language, onAmplitude: onAmplitude, onFinish: onFinish)
                     }
                 }
             }
             return
         }
+        guard shouldPlay() else { onFinish(); return }
         ttsEngine.speak(text, language: language, onAmplitude: onAmplitude, onFinish: onFinish)
     }
 

@@ -85,28 +85,17 @@ final class KokoroEngine: @unchecked Sendable {
         let styleShape: [Int64] = [1, Int64(style.count)]
         let speedShape: [Int64] = [1]
 
-        var tokensValue, styleValue, speedValue: OpaquePointer?
-        try tokens.withUnsafeMutableBufferPointer { buffer in
-            try Self.check(api.CreateTensorWithDataAsOrtValue(
-                memoryInfo, buffer.baseAddress, buffer.count * MemoryLayout<Int64>.stride,
-                tokensShape, tokensShape.count, ONNX_TENSOR_ELEMENT_DATA_TYPE_INT64, &tokensValue
-            ), api: api)
-        }
-        try styleCopy.withUnsafeMutableBufferPointer { buffer in
-            try Self.check(api.CreateTensorWithDataAsOrtValue(
-                memoryInfo, buffer.baseAddress, buffer.count * MemoryLayout<Float>.stride,
-                styleShape, styleShape.count, ONNX_TENSOR_ELEMENT_DATA_TYPE_FLOAT, &styleValue
-            ), api: api)
-        }
-        try speedCopy.withUnsafeMutableBufferPointer { buffer in
-            try Self.check(api.CreateTensorWithDataAsOrtValue(
-                memoryInfo, buffer.baseAddress, buffer.count * MemoryLayout<Float>.stride,
-                speedShape, speedShape.count, ONNX_TENSOR_ELEMENT_DATA_TYPE_FLOAT, &speedValue
-            ), api: api)
-        }
-        defer {
-            for v in [tokensValue, styleValue, speedValue] where v != nil { api.ReleaseValue(v!) }
-        }
+        // CreateTensorWithDataAsOrtValue does not copy. The pointers have to
+        // outlive Run, so the bytes live in storage we free only after it returns.
+        let tokensTensor = try copyTensor(tokens, shape: tokensShape, type: ONNX_TENSOR_ELEMENT_DATA_TYPE_INT64)
+        defer { api.ReleaseValue(tokensTensor.value); tokensTensor.storage.deallocate() }
+        let styleTensor = try copyTensor(styleCopy, shape: styleShape, type: ONNX_TENSOR_ELEMENT_DATA_TYPE_FLOAT)
+        defer { api.ReleaseValue(styleTensor.value); styleTensor.storage.deallocate() }
+        let speedTensor = try copyTensor(speedCopy, shape: speedShape, type: ONNX_TENSOR_ELEMENT_DATA_TYPE_FLOAT)
+        defer { api.ReleaseValue(speedTensor.value); speedTensor.storage.deallocate() }
+        var tokensValue: OpaquePointer? = tokensTensor.value
+        var styleValue: OpaquePointer? = styleTensor.value
+        var speedValue: OpaquePointer? = speedTensor.value
 
         let tokensNamePtr = strdup("tokens")
         let styleNamePtr = strdup("style")
@@ -140,6 +129,36 @@ final class KokoroEngine: @unchecked Sendable {
 
         let floatPtr = dataPtr.bindMemory(to: Float.self, capacity: elementCount)
         return Array(UnsafeBufferPointer(start: floatPtr, count: elementCount))
+    }
+
+    private func copyTensor<T>(
+        _ values: [T], shape: [Int64], type: ONNXTensorElementDataType
+    ) throws -> (value: OpaquePointer, storage: UnsafeMutableRawPointer) {
+        let byteCount = values.count * MemoryLayout<T>.stride
+        guard byteCount > 0 else { throw EngineError.invalidOutput }
+        let storage = UnsafeMutableRawPointer.allocate(
+            byteCount: byteCount, alignment: max(MemoryLayout<T>.alignment, 16)
+        )
+        values.withUnsafeBytes { raw in
+            storage.copyMemory(from: raw.baseAddress!, byteCount: raw.count)
+        }
+        var ortValue: OpaquePointer?
+        do {
+            try Self.check(
+                api.CreateTensorWithDataAsOrtValue(
+                    memoryInfo, storage, byteCount, shape, shape.count, type, &ortValue
+                ),
+                api: api
+            )
+        } catch {
+            storage.deallocate()
+            throw error
+        }
+        guard let ortValue else {
+            storage.deallocate()
+            throw EngineError.invalidOutput
+        }
+        return (ortValue, storage)
     }
 
     private static func check(_ status: OpaquePointer?, api: OrtApi) throws {

@@ -21,6 +21,9 @@ final class SystemTTSEngine: NSObject, AVSpeechSynthesizerDelegate {
     private var elapsed: Double = 0
     private var onAmplitude: ((Double) -> Void)?
     private var onFinish: (() -> Void)?
+    /// The utterance currently allowed to finish the session. A cancel of an
+    /// older utterance must not fire the callback installed for the next one.
+    private var activeUtterance: AVSpeechUtterance?
 
     override init() {
         super.init()
@@ -38,11 +41,17 @@ final class SystemTTSEngine: NSObject, AVSpeechSynthesizerDelegate {
             return
         }
 
+        amplitudeTimer?.invalidate()
+        amplitudeTimer = nil
+        self.onAmplitude = nil
+        self.onFinish = nil
+        let utterance = AVSpeechUtterance(string: trimmed)
+        activeUtterance = utterance
+        synthesizer.stopSpeaking(at: .immediate)
         self.onAmplitude = onAmplitude
         self.onFinish = onFinish
         elapsed = 0
 
-        let utterance = AVSpeechUtterance(string: trimmed)
         utterance.voice = AVSpeechSynthesisVoice(language: language == "ja" ? "ja-JP" : "en-US")
         // Slightly slower than default, matching the Python backend's
         // 160wpm (vs. macOS `say`'s ~175wpm default) — easier for a learner.
@@ -66,7 +75,14 @@ final class SystemTTSEngine: NSObject, AVSpeechSynthesizerDelegate {
     }
 
     func stop() {
+        activeUtterance = nil
+        amplitudeTimer?.invalidate()
+        amplitudeTimer = nil
+        onAmplitude = nil
+        let callback = onFinish
+        onFinish = nil
         synthesizer.stopSpeaking(at: .immediate)
+        callback?()
     }
 
     private func finish() {
@@ -80,10 +96,18 @@ final class SystemTTSEngine: NSObject, AVSpeechSynthesizerDelegate {
     }
 
     nonisolated func speechSynthesizer(_ synthesizer: AVSpeechSynthesizer, didFinish utterance: AVSpeechUtterance) {
-        Task { @MainActor in self.finish() }
+        let utterance = utterance
+        Task { @MainActor in
+            guard utterance === self.activeUtterance else { return }
+            self.finish()
+        }
     }
 
     nonisolated func speechSynthesizer(_ synthesizer: AVSpeechSynthesizer, didCancel utterance: AVSpeechUtterance) {
-        Task { @MainActor in self.finish() }
+        let utterance = utterance
+        Task { @MainActor in
+            guard utterance === self.activeUtterance else { return }
+            self.finish()
+        }
     }
 }

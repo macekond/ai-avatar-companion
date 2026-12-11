@@ -110,8 +110,11 @@ final class MicRecorder {
 
             let frameLength = Int(converted.frameLength)
             self.stateLock.withLock { state in
-                state.samples.append(contentsOf: UnsafeBufferPointer(start: channelData[0], count: frameLength))
-                state.sampleCount += frameLength
+                let room = STTConstants.maxSampleCount - state.sampleCount
+                guard room > 0 else { return }
+                let count = min(frameLength, room)
+                state.samples.append(contentsOf: UnsafeBufferPointer(start: channelData[0], count: count))
+                state.sampleCount += count
             }
         }
     }
@@ -190,7 +193,10 @@ final class MicRecorder {
     func pttStop() -> (hasAudio: Bool, samples: [Float]) {
         let (count, samples) = stateLock.withLock { state -> (Int, [Float]) in
             state.isCapturing = false
-            return (state.sampleCount, state.samples)
+            let captured = (state.sampleCount, state.samples)
+            state.samples.removeAll(keepingCapacity: true)
+            state.sampleCount = 0
+            return captured
         }
         return (STTConstants.hasEnoughAudio(sampleCount: count), samples)
     }
