@@ -58,6 +58,23 @@ public struct ChatMessage: Equatable {
 /// list a reply's LLM call sends — `history`'s exchanges interleaved between
 /// the system prompt and the new turn, in place of folding everything into
 /// one flat prompt string.
+/// Character ceiling for messages handed to the on-device model. The
+/// context is 2048 tokens (LlamaBridge); this stays under that for Latin
+/// text and for Japanese, and leaves room for the reply. Oldest exchanges
+/// are dropped first. The system prompt and the newest user turn stay.
+public let llmPromptCharacterBudget = 5000
+
+public func trimChatMessages(_ messages: [ChatMessage], maxCharacters: Int = llmPromptCharacterBudget) -> [ChatMessage] {
+    var result = messages
+    func weight(_ items: [ChatMessage]) -> Int {
+        items.reduce(0) { $0 + $1.content.count }
+    }
+    while weight(result) > maxCharacters, result.count >= 4 {
+        result.removeSubrange(1..<3)
+    }
+    return result
+}
+
 public func buildChatMessages(systemPrompt: String, history: ConversationHistory, userMessage: String) -> [ChatMessage] {
     var messages: [ChatMessage] = [ChatMessage(role: .system, content: systemPrompt)]
     for exchange in history.exchanges {

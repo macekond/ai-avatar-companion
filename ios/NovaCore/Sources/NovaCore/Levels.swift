@@ -32,6 +32,17 @@ public enum Levels {
         defaultLevelByLanguage[language] ?? "A"
     }
 
+    /// Language and level for a newly created profile. Unknown languages
+    /// fall back to English; a level from the wrong taxonomy falls back to
+    /// that language's default instead of being stored as-is.
+    public static func resolvedSelection(language: String?, level: String?) -> (language: String, level: String) {
+        let lang = language.flatMap { languages.contains($0) ? $0 : nil } ?? "en"
+        if let level, levelsFor(lang).contains(level) {
+            return (lang, level)
+        }
+        return (lang, defaultLevel(for: lang))
+    }
+
     /// Appended last to EVERY system prompt (see `PromptBuilder`), after the
     /// personality, level, and memory blocks. Placed last because the small
     /// local model weights the final instruction most heavily.

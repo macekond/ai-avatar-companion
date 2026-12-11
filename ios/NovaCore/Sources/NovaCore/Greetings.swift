@@ -37,10 +37,19 @@ public func ageSuffix(_ age: Int?, language: String) -> String {
 /// language falls back to English.
 public func systemText(_ key: String, language: String, _ fmt: [String: String]) -> String {
     let lang = greetingTemplates[language] != nil ? language : "en"
-    let template = greetingTemplates[lang]?[key] ?? greetingTemplates["en"]![key]!
+    guard let template = greetingTemplates[lang]?[key] ?? greetingTemplates["en"]?[key] else {
+        return ""
+    }
+    // Substitute each placeholder once. Values are shielded so a name of
+    // "{topic}" is not rewritten when the topic value is applied afterwards.
     var result = template
-    for (placeholder, value) in fmt {
-        result = result.replacingOccurrences(of: "{\(placeholder)}", with: value)
+    for key in fmt.keys.sorted() {
+        let shielded = (fmt[key] ?? "")
+            .replacingOccurrences(of: "{", with: "\u{FFFE}")
+            .replacingOccurrences(of: "}", with: "\u{FFFF}")
+        result = result.replacingOccurrences(of: "{\(key)}", with: shielded)
     }
     return result
+        .replacingOccurrences(of: "\u{FFFE}", with: "{")
+        .replacingOccurrences(of: "\u{FFFF}", with: "}")
 }

@@ -23,27 +23,34 @@ final class ModelDownloader: NSObject {
         let dir = Self.modelsDirectory()
         try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
 
-        let existing = (try? FileManager.default.contentsOfDirectory(atPath: dir.path))
-            .map(Set.init) ?? []
-        let needed = modelsNeedingDownload(specs, existingFiles: existing)
+        var existing: [String: Int64] = [:]
+        if let urls = try? FileManager.default.contentsOfDirectory(
+            at: dir, includingPropertiesForKeys: [.fileSizeKey], options: [.skipsHiddenFiles]
+        ) {
+            for url in urls {
+                let size = (try? url.resourceValues(forKeys: [.fileSizeKey]).fileSize).map(Int64.init) ?? 0
+                existing[url.lastPathComponent] = size
+            }
+        }
+        let needed = modelsNeedingDownload(specs, existingSizes: existing)
         guard !needed.isEmpty else { return true }
 
-        var allSucceeded = true
+        var requiredFailed = false
         for (index, spec) in needed.enumerated() {
             guard let url = spec.url else {
                 Diagnostics.log("model_download_failed", ["file": spec.filename, "reason": "invalid_url"])
-                allSucceeded = false
+                if spec.required { requiredFailed = true }
                 continue
             }
             let succeeded = await downloadOne(url: url, destination: dir.appendingPathComponent(spec.filename)) { received, expected in
                 onProgress(DownloadFileProgress(fileIndex: index, fileCount: needed.count, receivedBytes: received, expectedBytes: expected))
             }
             if !succeeded {
-                Diagnostics.log("model_download_failed", ["file": spec.filename])
-                allSucceeded = false
+                Diagnostics.log("model_download_failed", ["file": spec.filename, "required": spec.required ? "true" : "false"])
+                if spec.required { requiredFailed = true }
             }
         }
-        return allSucceeded
+        return !requiredFailed
     }
 
     /// `requestTimeout` is an idle timeout (no bytes for 30s), which is what

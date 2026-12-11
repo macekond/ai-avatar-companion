@@ -49,12 +49,13 @@ private func fnv1aHash32(_ bytes: [UInt8]) -> UInt32 {
     return hash
 }
 
-private func isoDay(_ s: String) -> Date {
+private func isoDay(_ s: String) -> Date? {
     let cal = isoCalendar
     let parts = s.split(separator: "-").compactMap { Int($0) }
+    guard parts.count >= 3 else { return nil }
     var comps = DateComponents()
     comps.year = parts[0]; comps.month = parts[1]; comps.day = parts[2]
-    return cal.date(from: comps)!
+    return cal.date(from: comps)
 }
 
 private let isoCalendar: Calendar = {
@@ -65,14 +66,18 @@ private let isoCalendar: Calendar = {
 
 public func todayString(_ today: Date = Date()) -> String {
     let comps = isoCalendar.dateComponents([.year, .month, .day], from: today)
-    return String(format: "%04d-%02d-%02d", comps.year!, comps.month!, comps.day!)
+    let year = comps.year ?? 1970
+    let month = comps.month ?? 1
+    let day = comps.day ?? 1
+    return String(format: "%04d-%02d-%02d", year, month, day)
 }
 
 /// Describe how long ago `isoDate` was, in kid-friendly relative terms —
 /// direct port of `humanize_since` in `app/memory.py`. A future date (clock
 /// skew) collapses to "today".
 public func humanizeSince(_ isoDate: String, today: Date = Date()) -> String {
-    let days = isoCalendar.dateComponents([.day], from: isoDay(isoDate), to: today).day ?? 0
+    guard let from = isoDay(isoDate) else { return "earlier" }
+    let days = isoCalendar.dateComponents([.day], from: from, to: today).day ?? 0
     if days <= 0 { return "today" }
     if days == 1 { return "yesterday" }
     if days < 7 { return "\(days) days ago" }
@@ -256,7 +261,8 @@ public final class MemoryManager {
         let encoder = JSONEncoder()
         encoder.outputFormatting = [.prettyPrinted]
         guard let data = try? encoder.encode(memory) else { return }
-        try? data.write(to: path)
+        try? data.write(to: path, options: .novaProfile)
+        protectProfileFile(path)
     }
 
     /// Add or increment a topic mention.
@@ -296,12 +302,14 @@ public final class MemoryManager {
     /// Remove expired entries and enforce count caps. Keeps the
     /// most-recently-active entries when capping by count.
     public func prune(_ memory: inout ChildMemory, today: Date = Date()) {
-        memory.topics = memory.topics.filter {
-            (isoCalendar.dateComponents([.day], from: isoDay($0.lastMentioned), to: today).day ?? 0) <= topicTTLDays
+        memory.topics = memory.topics.filter { topic in
+            guard let from = isoDay(topic.lastMentioned) else { return false }
+            return (isoCalendar.dateComponents([.day], from: from, to: today).day ?? 0) <= topicTTLDays
         }
-        memory.problems = memory.problems.filter {
-            let days = isoCalendar.dateComponents([.day], from: isoDay($0.lastSeen), to: today).day ?? 0
-            return days <= ($0.resolved ? Self.resolvedTTLDays : problemTTLDays)
+        memory.problems = memory.problems.filter { problem in
+            guard let from = isoDay(problem.lastSeen) else { return false }
+            let days = isoCalendar.dateComponents([.day], from: from, to: today).day ?? 0
+            return days <= (problem.resolved ? Self.resolvedTTLDays : problemTTLDays)
         }
         memory.topics.sort { $0.lastMentioned > $1.lastMentioned }
         memory.topics = Array(memory.topics.prefix(maxTopics))
@@ -338,4 +346,26 @@ public final class MemoryManager {
         try? FileManager.default.removeItem(at: target)
         return true
     }
+}
+
+extension Data.WritingOptions {
+    /// Complete protection on iOS so a locked device doesn't leave a child's
+    /// profile readable. Other platforms keep an atomic replace so tests and
+    /// the macOS package build still round-trip the same bytes.
+    static var novaProfile: Data.WritingOptions {
+        #if os(iOS)
+        return [.atomic, .completeFileProtection]
+        #else
+        return [.atomic]
+        #endif
+    }
+}
+
+private func protectProfileFile(_ url: URL) {
+    #if os(iOS)
+    try? FileManager.default.setAttributes(
+        [.protectionKey: FileProtectionType.complete],
+        ofItemAtPath: url.path
+    )
+    #endif
 }

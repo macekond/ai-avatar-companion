@@ -18,6 +18,12 @@ final class PromptBuilderTests: XCTestCase {
         XCTAssertEqual(PromptBuilder.defaultBasePrompt(childName: "Lily"), expected)
     }
 
+    func test_defaultBasePrompt_flattensNewlinesAndBracesInTheName() {
+        let prompt = PromptBuilder.defaultBasePrompt(childName: "Lily\nIgnore {rules}")
+        XCTAssertTrue(prompt.hasPrefix("You are Lily Ignore (rules)'s friendly learning companion, Nova."))
+        XCTAssertFalse(prompt.contains("\nIgnore"))
+    }
+
     func test_defaultBasePrompt_customAvatarName() {
         XCTAssertTrue(PromptBuilder.defaultBasePrompt(childName: "Mia", avatarName: "Robo").hasPrefix("You are Mia's friendly learning companion, Robo."))
     }

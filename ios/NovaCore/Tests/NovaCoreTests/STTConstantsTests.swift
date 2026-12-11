@@ -28,4 +28,9 @@ final class STTConstantsTests: XCTestCase {
     func test_hasEnoughAudio_wellAboveThreshold_isTrue() {
         XCTAssertTrue(STTConstants.hasEnoughAudio(sampleCount: 16_000))
     }
+
+    func test_maxSampleCount_matchesTwentySecondWatchdog() {
+        XCTAssertEqual(STTConstants.maxCaptureDurationS, 20, accuracy: 0.0001)
+        XCTAssertEqual(STTConstants.maxSampleCount, 320_000)
+    }
 }

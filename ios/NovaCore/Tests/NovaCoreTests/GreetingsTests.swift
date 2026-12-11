@@ -31,6 +31,14 @@ final class GreetingsTests: XCTestCase {
         XCTAssertEqual(fr, en)
     }
 
+    func test_systemText_placeholderInsideAValue_isNotReplaced() {
+        let text = systemText(
+            "greeting_returning_topic", language: "en",
+            ["name": "{topic}", "age_suffix": "", "topic": "dogs"]
+        )
+        XCTAssertEqual(text, "Welcome back, {topic}! Last time we talked about dogs. What's new today?")
+    }
+
     func test_systemText_greetingReturningWithTopic() {
         let text = systemText(
             "greeting_returning_topic", language: "en",

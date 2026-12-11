@@ -62,6 +62,11 @@ final class HumanizeSinceTests: XCTestCase {
     func test_monthsAgo() {
         XCTAssertEqual(humanizeSince(ISO8601Date.string(2026, 4, 1), today: today), "3 months ago")
     }
+
+    func test_unparseableDate_doesNotCrash() {
+        XCTAssertEqual(humanizeSince("not-a-date", today: today), "earlier")
+        XCTAssertEqual(humanizeSince("", today: today), "earlier")
+    }
 }
 
 final class ChildProfileTests: XCTestCase {
@@ -190,6 +195,16 @@ final class MemoryManagerTests: XCTestCase {
         ]
         mgr.prune(&memory, today: ISO8601Date.date(2026, 7, 22))
         XCTAssertEqual(memory.problems.map(\.type), ["b"])
+    }
+
+    func test_prune_dropsUnparseableDates() {
+        let mgr = MemoryManager(profilesDir: tempDir, slug: "lily")
+        var memory = ChildMemory(profile: ChildProfile(name: "Lily"))
+        memory.topics = [Topic(keyword: "nope", mentionCount: 1, lastMentioned: "yesterday")]
+        memory.problems = [Problem(type: "a", example: "x", correction: "y", lastSeen: "nope")]
+        mgr.prune(&memory, today: ISO8601Date.date(2026, 7, 22))
+        XCTAssertTrue(memory.topics.isEmpty)
+        XCTAssertTrue(memory.problems.isEmpty)
     }
 }
 

@@ -36,3 +36,40 @@ public final class GenerationGuard {
         action()
     }
 }
+
+/// Why an in-flight transcription or reply must not land on the session.
+public enum TurnInvalidation: Equatable {
+    /// The child tapped to interrupt while Nova was thinking or speaking.
+    case bargeIn
+    /// The active profile changed, or the practice language changed.
+    case profileSwitch
+    /// The WebSocket for this turn went away.
+    case disconnect
+}
+
+/// One connection's in-flight turn. `capture()` before the async work
+/// (speech-to-text, the reply). `invalidate` on barge-in, profile switch,
+/// or disconnect. `commit` runs only when that captured token is still
+/// the current turn — a completion must not clear the invalidation itself.
+public final class TurnTracker {
+    private let guard_ = GenerationGuard()
+
+    public init() {}
+
+    public func capture() -> GenerationGuard.Token {
+        guard_.currentToken()
+    }
+
+    public func invalidate(_ reason: TurnInvalidation) {
+        _ = reason
+        guard_.advance()
+    }
+
+    public func isCurrent(_ token: GenerationGuard.Token) -> Bool {
+        guard_.isCurrent(token)
+    }
+
+    public func commit(_ token: GenerationGuard.Token, _ action: () -> Void) {
+        guard_.apply(token, action)
+    }
+}

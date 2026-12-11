@@ -72,6 +72,24 @@ final class LevelsTests: XCTestCase {
         XCTAssertEqual(Levels.instructions(forLevel: "A", language: "fr"), "")
     }
 
+    func test_resolvedSelection_unknownLanguage_fallsBackToEnglish() {
+        let selection = Levels.resolvedSelection(language: "fr", level: "A")
+        XCTAssertEqual(selection.language, "en")
+        XCTAssertEqual(selection.level, "A")
+    }
+
+    func test_resolvedSelection_levelFromTheWrongTaxonomy_usesLanguageDefault() {
+        let selection = Levels.resolvedSelection(language: "ja", level: "A")
+        XCTAssertEqual(selection.language, "ja")
+        XCTAssertEqual(selection.level, "N5")
+    }
+
+    func test_resolvedSelection_keepsAValidPair() {
+        let selection = Levels.resolvedSelection(language: "ja", level: "N3")
+        XCTAssertEqual(selection.language, "ja")
+        XCTAssertEqual(selection.level, "N3")
+    }
+
     func test_allLevelsHaveInstructions() {
         for level in Levels.levelsFor("en") {
             XCTAssertFalse(Levels.instructions(forLevel: level, language: "en").isEmpty, "missing EN instructions for \(level)")

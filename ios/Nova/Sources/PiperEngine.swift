@@ -72,38 +72,31 @@ final class PiperEngine: @unchecked Sendable {
         let scalesShape: [Int64] = [3]
         let sidShape: [Int64] = [1]
 
-        var idsValue, lengthsValue, scalesValue, sidValue: OpaquePointer?
-        try ids.withUnsafeMutableBufferPointer { buffer in
-            try Self.check(api.CreateTensorWithDataAsOrtValue(
-                memoryInfo, buffer.baseAddress, buffer.count * MemoryLayout<Int64>.stride,
-                idsShape, idsShape.count, ONNX_TENSOR_ELEMENT_DATA_TYPE_INT64, &idsValue
-            ), api: api)
-        }
-        try lengths.withUnsafeMutableBufferPointer { buffer in
-            try Self.check(api.CreateTensorWithDataAsOrtValue(
-                memoryInfo, buffer.baseAddress, buffer.count * MemoryLayout<Int64>.stride,
-                lengthsShape, lengthsShape.count, ONNX_TENSOR_ELEMENT_DATA_TYPE_INT64, &lengthsValue
-            ), api: api)
-        }
-        try scales.withUnsafeMutableBufferPointer { buffer in
-            try Self.check(api.CreateTensorWithDataAsOrtValue(
-                memoryInfo, buffer.baseAddress, buffer.count * MemoryLayout<Float>.stride,
-                scalesShape, scalesShape.count, ONNX_TENSOR_ELEMENT_DATA_TYPE_FLOAT, &scalesValue
-            ), api: api)
-        }
+        let idsTensor = try copyTensor(ids, shape: idsShape, type: ONNX_TENSOR_ELEMENT_DATA_TYPE_INT64)
+        defer { api.ReleaseValue(idsTensor.value); idsTensor.storage.deallocate() }
+        let lengthsTensor = try copyTensor(lengths, shape: lengthsShape, type: ONNX_TENSOR_ELEMENT_DATA_TYPE_INT64)
+        defer { api.ReleaseValue(lengthsTensor.value); lengthsTensor.storage.deallocate() }
+        let scalesTensor = try copyTensor(scales, shape: scalesShape, type: ONNX_TENSOR_ELEMENT_DATA_TYPE_FLOAT)
+        defer { api.ReleaseValue(scalesTensor.value); scalesTensor.storage.deallocate() }
 
         let usesSpeakerId = config.numSpeakers > 1
+        let sidTensor: (value: OpaquePointer, storage: UnsafeMutableRawPointer)?
         if usesSpeakerId {
-            try sid.withUnsafeMutableBufferPointer { buffer in
-                try Self.check(api.CreateTensorWithDataAsOrtValue(
-                    memoryInfo, buffer.baseAddress, buffer.count * MemoryLayout<Int64>.stride,
-                    sidShape, sidShape.count, ONNX_TENSOR_ELEMENT_DATA_TYPE_INT64, &sidValue
-                ), api: api)
-            }
+            let made = try copyTensor(sid, shape: sidShape, type: ONNX_TENSOR_ELEMENT_DATA_TYPE_INT64)
+            sidTensor = made
+        } else {
+            sidTensor = nil
         }
         defer {
-            for v in [idsValue, lengthsValue, scalesValue, sidValue] where v != nil { api.ReleaseValue(v!) }
+            if let sidTensor {
+                api.ReleaseValue(sidTensor.value)
+                sidTensor.storage.deallocate()
+            }
         }
+        var idsValue: OpaquePointer? = idsTensor.value
+        var lengthsValue: OpaquePointer? = lengthsTensor.value
+        var scalesValue: OpaquePointer? = scalesTensor.value
+        var sidValue: OpaquePointer? = sidTensor?.value
 
         let inputNamePtr = strdup("input")
         let lengthsNamePtr = strdup("input_lengths")
@@ -140,6 +133,36 @@ final class PiperEngine: @unchecked Sendable {
 
         let floatPtr = dataPtr.bindMemory(to: Float.self, capacity: elementCount)
         return Array(UnsafeBufferPointer(start: floatPtr, count: elementCount))
+    }
+
+    private func copyTensor<T>(
+        _ values: [T], shape: [Int64], type: ONNXTensorElementDataType
+    ) throws -> (value: OpaquePointer, storage: UnsafeMutableRawPointer) {
+        let byteCount = values.count * MemoryLayout<T>.stride
+        guard byteCount > 0 else { throw EngineError.invalidOutput }
+        let storage = UnsafeMutableRawPointer.allocate(
+            byteCount: byteCount, alignment: max(MemoryLayout<T>.alignment, 16)
+        )
+        values.withUnsafeBytes { raw in
+            storage.copyMemory(from: raw.baseAddress!, byteCount: raw.count)
+        }
+        var ortValue: OpaquePointer?
+        do {
+            try Self.check(
+                api.CreateTensorWithDataAsOrtValue(
+                    memoryInfo, storage, byteCount, shape, shape.count, type, &ortValue
+                ),
+                api: api
+            )
+        } catch {
+            storage.deallocate()
+            throw error
+        }
+        guard let ortValue else {
+            storage.deallocate()
+            throw EngineError.invalidOutput
+        }
+        return (ortValue, storage)
     }
 
     private static func check(_ status: OpaquePointer?, api: OrtApi) throws {

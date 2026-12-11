@@ -57,4 +57,27 @@ final class BuildChatMessagesTests: XCTestCase {
         XCTAssertEqual(messages.map(\.role), [.system, .user, .assistant, .user, .assistant, .user])
         XCTAssertEqual(messages.map(\.content), ["sys", "Hi", "Hello!", "How are you", "Great, thanks!", "Bye"])
     }
+
+    func test_trim_dropsOldestExchangesUntilUnderBudget() {
+        let messages = [
+            ChatMessage(role: .system, content: "SYS"),
+            ChatMessage(role: .user, content: "one-one"),
+            ChatMessage(role: .assistant, content: "aaa"),
+            ChatMessage(role: .user, content: "two-two"),
+            ChatMessage(role: .assistant, content: "bbb"),
+            ChatMessage(role: .user, content: "now"),
+        ]
+        let trimmed = trimChatMessages(messages, maxCharacters: 12)
+        XCTAssertEqual(trimmed.map(\.content), ["SYS", "now"])
+    }
+
+    func test_trim_keepsSystemAndLatestUserWhenTheyAloneExceedTheBudget() {
+        let messages = [
+            ChatMessage(role: .system, content: String(repeating: "s", count: 40)),
+            ChatMessage(role: .user, content: "hi"),
+        ]
+        let trimmed = trimChatMessages(messages, maxCharacters: 10)
+        XCTAssertEqual(trimmed.count, 2)
+        XCTAssertEqual(trimmed.last?.content, "hi")
+    }
 }

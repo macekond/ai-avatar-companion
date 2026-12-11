@@ -34,8 +34,29 @@ private struct WebView: UIViewRepresentable {
     /// in with no way back out. `viewForZooming` returning nil is the
     /// documented way to make a `UIScrollView` un-zoomable outright, on top
     /// of pinning both scale bounds to 1.
-    final class ZoomLockDelegate: NSObject, UIScrollViewDelegate {
+    final class ZoomLockDelegate: NSObject, UIScrollViewDelegate, WKNavigationDelegate, WKUIDelegate {
         func viewForZooming(in scrollView: UIScrollView) -> UIView? { nil }
+
+        func webView(
+            _ webView: WKWebView,
+            decidePolicyFor navigationAction: WKNavigationAction,
+            decisionHandler: @escaping (WKNavigationActionPolicy) -> Void
+        ) {
+            if navigationAction.request.url?.scheme == NovaSchemeHandler.scheme {
+                decisionHandler(.allow)
+            } else {
+                decisionHandler(.cancel)
+            }
+        }
+
+        func webView(
+            _ webView: WKWebView,
+            createWebViewWith configuration: WKWebViewConfiguration,
+            for navigationAction: WKNavigationAction,
+            windowFeatures: WKWindowFeatures
+        ) -> WKWebView? {
+            nil
+        }
     }
 
     func makeCoordinator() -> ZoomLockDelegate { ZoomLockDelegate() }
@@ -53,6 +74,8 @@ private struct WebView: UIViewRepresentable {
         webView.scrollView.maximumZoomScale = 1
         webView.scrollView.bouncesZoom = false
         webView.scrollView.delegate = context.coordinator
+        webView.navigationDelegate = context.coordinator
+        webView.uiDelegate = context.coordinator
         webView.load(URLRequest(url: NovaSchemeHandler.appURL))
         return webView
     }
