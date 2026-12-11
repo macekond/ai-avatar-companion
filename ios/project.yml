@@ -18,6 +18,12 @@ targets:
       - path: Nova/Resources/Assets.xcassets
       - path: Nova/Resources/PrivacyInfo.xcprivacy
         buildPhase: resources
+      # Folder reference so phondata stays inside espeak-ng-data/. Filled by
+      # the prebuild script from the espeak-ng build; empty until then.
+      - path: Nova/Resources/espeak-ng-data
+        type: folder
+        buildPhase: resources
+        optional: true
     dependencies:
       - package: NovaCore
         product: NovaCore
@@ -70,6 +76,22 @@ targets:
           npm --prefix "$SRCROOT/../ui" run build -- --base=./
           rm -rf "$SRCROOT/Nova/Resources/www"
           cp -R "$SRCROOT/../ui/dist" "$SRCROOT/Nova/Resources/www"
+        basedOnDependencyAnalysis: false
+      - name: Copy espeak-ng-data
+        script: |
+          set -e
+          # Data compiled by ios/scripts/build-espeak-ng-ios.sh for this exact
+          # espeak-ng. It is not a download: an upstream pack is a different
+          # espeak version and espeak_Initialize rejects it. The script says
+          # the device and simulator copies are identical.
+          SRC="$SRCROOT/../NativeCores/espeak-ng/build-apple/espeak-ng-data"
+          DEST="$SRCROOT/Nova/Resources/espeak-ng-data"
+          if [ -f "$SRC/phondata" ]; then
+            rm -rf "$DEST"
+            cp -R "$SRC" "$DEST"
+          else
+            echo "warning: $SRC is missing (run ios/scripts/build-espeak-ng-ios.sh). English Piper will use the system voice."
+          fi
         basedOnDependencyAnalysis: false
     settings:
       base:

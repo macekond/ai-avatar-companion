@@ -38,10 +38,9 @@ final class EspeakPhonemizer: @unchecked Sendable {
     private static let clauseColon = 30 | clauseIntonationFullStop | clauseTypeClause
     private static let clauseSemicolon = 30 | clauseIntonationComma | clauseTypeClause
 
-    /// `dataDir` is espeak-ng's compiled dictionary/intonation data directory
-    /// (`build-apple/espeak-ng-data` from `build-espeak-ng-ios.sh`, not
-    /// bundled in git — Phase 9's on-demand download, same pattern as the
-    /// other models/dictionaries).
+    /// `dataDir` is the compiled `espeak-ng-data` directory from
+    /// `build-espeak-ng-ios.sh`, bundled into the app. espeak accepts that
+    /// directory itself, or a parent that contains `espeak-ng-data`.
     init(dataDir: String) throws {
         guard espeak_Initialize(AUDIO_OUTPUT_SYNCHRONOUS, 0, dataDir, 0) >= 0 else {
             throw PhonemizerError.initializeFailed

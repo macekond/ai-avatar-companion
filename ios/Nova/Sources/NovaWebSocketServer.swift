@@ -180,9 +180,8 @@ public final class NovaWebSocketServer: ObservableObject {
         ),
         // TTS weights are optional. A failed download falls back to the
         // system voice and does not block speech-to-text or the LLM.
-        // espeak-ng-data is not here: it has to be the data directory
-        // produced by ios/scripts/build-espeak-ng-ios.sh for this exact
-        // espeak-ng build. A generic upstream pack will not match.
+        // espeak-ng-data is not a download. The Xcode prebuild copies the
+        // directory produced by build-espeak-ng-ios.sh into the app bundle.
         ModelSpec(
             filename: "kokoro-v1.0.onnx",
             urlString: "https://github.com/thewh1teagle/kokoro-onnx/releases/download/model-files-v1.0/kokoro-v1.0.onnx",
@@ -443,15 +442,31 @@ public final class NovaWebSocketServer: ObservableObject {
         }
     }
 
-    /// espeak-ng's compiled dictionary/intonation data (Phase 9: not bundled
-    /// — see `build-espeak-ng-ios.sh`'s `build-apple/espeak-ng-data` output).
+    /// espeak-ng's compiled dictionary. The bundle copy is produced by
+    /// `build-espeak-ng-ios.sh` and copied in by the Xcode prebuild. If that
+    /// copy has no `phondata` yet, a directory under Application Support is
+    /// used (the simulator checks placed it there).
     private static func espeakDataDirectory() -> String? {
+        let bundled = Bundle.main.url(forResource: "espeak-ng-data", withExtension: nil)?.path
+            ?? Bundle.main.resourceURL?.appendingPathComponent("espeak-ng-data").path
+        if let bundled, Self.isEspeakDataDirectory(bundled) {
+            return bundled
+        }
         guard let dir = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask).first else {
             return nil
         }
         let path = dir.appendingPathComponent("models/espeak-ng-data").path
+        return Self.isEspeakDataDirectory(path) ? path : nil
+    }
+
+    /// `phondata` is the compiled table espeak_Initialize reads. An empty
+    /// placeholder directory (the gitkeep before the prebuild copy) is not data.
+    private static func isEspeakDataDirectory(_ path: String) -> Bool {
         var isDirectory: ObjCBool = false
-        return FileManager.default.fileExists(atPath: path, isDirectory: &isDirectory) && isDirectory.boolValue ? path : nil
+        guard FileManager.default.fileExists(atPath: path, isDirectory: &isDirectory), isDirectory.boolValue else {
+            return false
+        }
+        return FileManager.default.fileExists(atPath: (path as NSString).appendingPathComponent("phondata"))
     }
 
     /// The compiled naist-jdic directory — not bundled in git (Phase 9: it's
