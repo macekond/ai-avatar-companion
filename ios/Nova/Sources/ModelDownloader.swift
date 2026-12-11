@@ -1,3 +1,4 @@
+import CryptoKit
 import Foundation
 import NovaCore
 
@@ -22,6 +23,7 @@ final class ModelDownloader: NSObject {
     func downloadMissing(_ specs: [ModelSpec], onProgress: @escaping @MainActor (DownloadFileProgress) -> Void) async -> Bool {
         let dir = Self.modelsDirectory()
         try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        excludeFromBackup(dir)
 
         var existing: [String: Int64] = [:]
         if let urls = try? FileManager.default.contentsOfDirectory(
@@ -32,7 +34,13 @@ final class ModelDownloader: NSObject {
                 existing[url.lastPathComponent] = size
             }
         }
-        let needed = modelsNeedingDownload(specs, existingSizes: existing)
+        let needed = specs.filter { spec in
+            if let unpack = spec.unpackDirectory {
+                let marker = dir.appendingPathComponent(unpack).appendingPathComponent("sys.dic")
+                return !FileManager.default.fileExists(atPath: marker.path)
+            }
+            return !modelsNeedingDownload([spec], existingSizes: existing).isEmpty
+        }
         guard !needed.isEmpty else { return true }
 
         var requiredFailed = false
@@ -42,15 +50,80 @@ final class ModelDownloader: NSObject {
                 if spec.required { requiredFailed = true }
                 continue
             }
-            let succeeded = await downloadOne(url: url, destination: dir.appendingPathComponent(spec.filename)) { received, expected in
+            let destination = dir.appendingPathComponent(spec.filename)
+            let succeeded = await downloadOne(url: url, destination: destination) { received, expected in
                 onProgress(DownloadFileProgress(fileIndex: index, fileCount: needed.count, receivedBytes: received, expectedBytes: expected))
             }
-            if !succeeded {
+            var accepted = succeeded
+            if accepted, let expectedHash = spec.sha256, sha256Hex(of: destination) != expectedHash {
+                Diagnostics.log("model_download_failed", ["file": spec.filename, "reason": "checksum"])
+                try? FileManager.default.removeItem(at: destination)
+                accepted = false
+            }
+            if accepted, let unpack = spec.unpackDirectory {
+                let unpacked = unpackTarGz(at: destination, into: dir.appendingPathComponent(unpack))
+                try? FileManager.default.removeItem(at: destination)
+                if !unpacked {
+                    Diagnostics.log("model_download_failed", ["file": spec.filename, "reason": "unpack"])
+                    accepted = false
+                }
+            }
+            if !accepted {
                 Diagnostics.log("model_download_failed", ["file": spec.filename, "required": spec.required ? "true" : "false"])
                 if spec.required { requiredFailed = true }
             }
         }
         return !requiredFailed
+    }
+
+    private func sha256Hex(of url: URL) -> String? {
+        guard let handle = try? FileHandle(forReadingFrom: url) else { return nil }
+        defer { try? handle.close() }
+        var hasher = SHA256()
+        while true {
+            let chunk = handle.readData(ofLength: 1024 * 1024)
+            if chunk.isEmpty { break }
+            hasher.update(data: chunk)
+        }
+        return hasher.finalize().map { String(format: "%02x", $0) }.joined()
+    }
+
+    /// Gunzip a `.tar.gz` and install the dictionary directory that contains
+    /// `sys.dic` at `destination` (for example `models/openjtalk_dic`).
+    private func unpackTarGz(at archive: URL, into destination: URL) -> Bool {
+        let fm = FileManager.default
+        guard let compressed = try? Data(contentsOf: archive),
+              let inflated = NovaGunzip(compressed),
+              let entries = try? readUstarEntries(inflated)
+        else { return false }
+
+        let scratch = destination.deletingLastPathComponent().appendingPathComponent(".unpack-\(UUID().uuidString)")
+        defer { try? fm.removeItem(at: scratch) }
+        do {
+            try fm.createDirectory(at: scratch, withIntermediateDirectories: true)
+            let root = scratch.standardizedFileURL
+            for entry in entries {
+                if entry.path.contains("..") { return false }
+                let dest = root.appendingPathComponent(entry.path).standardizedFileURL
+                guard dest.path == root.path || dest.path.hasPrefix(root.path + "/") else { return false }
+                if entry.isDirectory {
+                    try fm.createDirectory(at: dest, withIntermediateDirectories: true)
+                } else {
+                    try fm.createDirectory(at: dest.deletingLastPathComponent(), withIntermediateDirectories: true)
+                    try entry.data.write(to: dest)
+                }
+            }
+            guard let sys = try fm.subpathsOfDirectory(atPath: scratch.path).first(where: { ($0 as NSString).lastPathComponent == "sys.dic" }) else {
+                return false
+            }
+            let dicDir = scratch.appendingPathComponent(sys).deletingLastPathComponent()
+            try? fm.removeItem(at: destination)
+            try fm.moveItem(at: dicDir, to: destination)
+            excludeFromBackup(destination)
+            return true
+        } catch {
+            return false
+        }
     }
 
     /// `requestTimeout` is an idle timeout (no bytes for 30s), which is what

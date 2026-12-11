@@ -7,10 +7,9 @@ import AVFoundation
 ///
 /// Unlike the Python original (a `sounddevice` output-stream callback that
 /// naturally fires once per hardware block), this schedules the whole buffer
-/// on an `AVAudioPlayerNode` up front and drives the amplitude callback off
-/// a wall-clock `Timer` in lockstep with elapsed playback time — accurate
-/// because both playback and the timer advance at real-time rate against
-/// the same fixed sample rate.
+/// on an `AVAudioPlayerNode` up front. Amplitude is sampled from a 50 ms
+/// timer. The utterance ends when the buffer's playback completion fires,
+/// not when the timer thinks the samples have run out.
 @MainActor
 final class KokoroPlayer {
     private let engine = AVAudioEngine()
@@ -22,6 +21,9 @@ final class KokoroPlayer {
     private var blockSize: Int = 1
     private var position: Int = 0
     private var finished = false
+    /// Bumped on every play and stop so a completion callback from the
+    /// buffer that was just replaced cannot finish the new utterance.
+    private var playGeneration = 0
 
     init() {
         engine.attach(playerNode)
@@ -35,6 +37,8 @@ final class KokoroPlayer {
         // Calling that callback here re-enters play() from the previous
         // sentence chain and then this call overwrites the new buffer.
         halt(notify: false)
+        playGeneration += 1
+        let generation = playGeneration
         finished = false
         guard !samples.isEmpty else {
             onAmplitude(0.0)
@@ -69,7 +73,12 @@ final class KokoroPlayer {
             return
         }
 
-        playerNode.scheduleBuffer(buffer, completionHandler: nil)
+        playerNode.scheduleBuffer(buffer, completionCallbackType: .dataPlayedBack) { [weak self] _ in
+            Task { @MainActor in
+                guard let self, self.playGeneration == generation else { return }
+                self.finish()
+            }
+        }
         playerNode.play()
 
         amplitudeTimer = Timer.scheduledTimer(withTimeInterval: 0.05, repeats: true) { [weak self] _ in
@@ -78,6 +87,7 @@ final class KokoroPlayer {
     }
 
     func stop() {
+        playGeneration += 1
         halt(notify: true)
     }
 
@@ -98,18 +108,12 @@ final class KokoroPlayer {
     private func tick() {
         guard !finished else { return }
         let end = min(position + blockSize, samples.count)
-        guard position < end else {
-            finish()
-            return
-        }
+        guard position < end else { return }
         let chunk = samples[position..<end]
         let meanSquare = chunk.reduce(0.0) { $0 + Double($1) * Double($1) } / Double(chunk.count)
         let rms = meanSquare.squareRoot()
         onAmplitude?(min(1.0, rms * 5.0))
         position = end
-        if position >= samples.count {
-            finish()
-        }
     }
 
     private func finish() {

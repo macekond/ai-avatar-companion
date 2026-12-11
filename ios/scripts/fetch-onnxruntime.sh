@@ -2,27 +2,54 @@
 # Fetches the official prebuilt onnxruntime.xcframework (needed for Piper's
 # and Kokoro's acoustic models) into NativeCores/onnxruntime/build-apple/.
 #
-# onnxruntime ships NO iOS binary in its GitHub releases (checked
-# api.github.com/repos/microsoft/onnxruntime/releases/latest — only linux/
-# macos/windows assets). Its iOS distribution goes through CocoaPods
-# ("onnxruntime-c"), whose podspec points at a prebuilt xcframework hosted
-# directly by Microsoft — found via the CocoaPods CDN's MD5-sharded path:
-#   https://cdn.cocoapods.org/Specs/<h[0]>/<h[1]>/<h[2]>/onnxruntime-c/<version>/onnxruntime-c.podspec.json
-# where h = md5("onnxruntime-c"). That podspec's `source.http` is this URL.
+# onnxruntime ships no iOS binary in its GitHub releases. CocoaPods
+# ("onnxruntime-c") points source.http at
+#   https://download.onnxruntime.ai/pod-archive-onnxruntime-c-<version>.zip
+# That host currently presents a *.azureedge.net certificate and returns 404
+# for 1.20.0 through 1.30.0 (microsoft/onnxruntime#34408). The same 1.20.0
+# xcframework is inside the official Microsoft.ML.OnnxRuntime NuGet package,
+# which is what this script downloads. Stay on 1.20.0: the app's C calls are
+# built against that ORT_API_VERSION.
 #
 # Not vendored in git — same reasoning as whisper.xcframework/llama.xcframework/
 # openjtalk.xcframework (all gitignored build artifacts, regenerated locally).
-set -e
+set -euo pipefail
 VERSION="1.20.0"
-URL="https://download.onnxruntime.ai/pod-archive-onnxruntime-c-${VERSION}.zip"
+NUPKG_URL="https://api.nuget.org/v3-flatcontainer/microsoft.ml.onnxruntime/${VERSION}/microsoft.ml.onnxruntime.${VERSION}.nupkg"
+# sha256 of the nupkg, then of the xcframework zip stored inside it.
+NUPKG_SHA256="36dbafacb1bc532e92d02371bd70582a61105872561fc9982314854d1c7ebf72"
+XCF_SHA256="d92cacf2ec95cddff5b4b87695b7772563cba0de6cfa28c81627ed2a8f9c399c"
+INNER_ZIP="runtimes/ios/native/onnxruntime.xcframework.zip"
 DEST="$(dirname "${BASH_SOURCE[0]}")/../../NativeCores/onnxruntime"
 
+hash_file() {
+  if command -v sha256sum >/dev/null 2>&1; then
+    sha256sum "$1" | awk '{print $1}'
+  else
+    shasum -a 256 "$1" | awk '{print $1}'
+  fi
+}
+
+expect_hash() {
+  local file="$1" expected="$2" label="$3"
+  local actual
+  actual="$(hash_file "$file")"
+  if [ "$actual" != "$expected" ]; then
+    echo "checksum mismatch for ${label}: expected ${expected}, got ${actual}" >&2
+    exit 1
+  fi
+}
+
 mkdir -p "$DEST/build-apple"
-curl -sL "$URL" -o /tmp/onnxruntime-c.zip
+curl -fL "$NUPKG_URL" -o /tmp/onnxruntime-c.nupkg
+expect_hash /tmp/onnxruntime-c.nupkg "$NUPKG_SHA256" "Microsoft.ML.OnnxRuntime ${VERSION} nupkg"
+unzip -p /tmp/onnxruntime-c.nupkg "$INNER_ZIP" > /tmp/onnxruntime-c.zip
+expect_hash /tmp/onnxruntime-c.zip "$XCF_SHA256" "onnxruntime.xcframework.zip"
+rm -rf /tmp/onnxruntime-c-extracted
 unzip -oq /tmp/onnxruntime-c.zip -d /tmp/onnxruntime-c-extracted
 rm -rf "$DEST/build-apple/onnxruntime.xcframework"
 mv /tmp/onnxruntime-c-extracted/onnxruntime.xcframework "$DEST/build-apple/"
-rm -rf /tmp/onnxruntime-c.zip /tmp/onnxruntime-c-extracted
+rm -rf /tmp/onnxruntime-c.nupkg /tmp/onnxruntime-c.zip /tmp/onnxruntime-c-extracted
 
 # Flattened headers dir (project.yml's HEADER_SEARCH_PATHS): the xcframework's
 # per-platform slice paths (ios-arm64 vs ios-arm64_x86_64-simulator) aren't a

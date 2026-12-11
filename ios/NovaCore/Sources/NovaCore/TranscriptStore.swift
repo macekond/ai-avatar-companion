@@ -50,6 +50,7 @@ public final class TranscriptStore {
     private func append(_ record: [String: Any]) {
         guard !deleted else { return }
         try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        excludeFromBackup(dir)
         guard let data = try? JSONSerialization.data(withJSONObject: record) else { return }
         guard let line = (String(data: data, encoding: .utf8).map { $0 + "\n" })?.data(using: .utf8) else { return }
 

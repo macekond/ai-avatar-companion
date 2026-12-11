@@ -30,16 +30,48 @@ import XCTest
 final class NovaWebSocketServerE2ETests: XCTestCase {
     private static let port: UInt16 = 8765
 
+    private var stashRoot: URL?
+
     override func setUp() async throws {
         try await super.setUp()
-        clearPersistedProfileState()
+        stashAndClearPersistedProfileState()
     }
 
-    private func clearPersistedProfileState() {
+    override func tearDown() async throws {
+        restorePersistedProfileState()
+        try await super.tearDown()
+    }
+
+    /// Move the app's profiles and transcripts aside for the test, then put
+    /// them back. Deleting them outright wiped a developer's simulator data
+    /// when the suite ran inside the host app.
+    private func stashAndClearPersistedProfileState() {
         let fm = FileManager.default
         guard let support = fm.urls(for: .applicationSupportDirectory, in: .userDomainMask).first else { return }
-        try? fm.removeItem(at: support.appendingPathComponent("profiles"))
-        try? fm.removeItem(at: support.appendingPathComponent("transcripts"))
+        let stash = fm.temporaryDirectory.appendingPathComponent("nova-e2e-\(UUID().uuidString)")
+        try? fm.createDirectory(at: stash, withIntermediateDirectories: true)
+        for name in ["profiles", "transcripts"] {
+            let src = support.appendingPathComponent(name)
+            guard fm.fileExists(atPath: src.path) else { continue }
+            try? fm.moveItem(at: src, to: stash.appendingPathComponent(name))
+        }
+        stashRoot = stash
+    }
+
+    private func restorePersistedProfileState() {
+        let fm = FileManager.default
+        guard let support = fm.urls(for: .applicationSupportDirectory, in: .userDomainMask).first,
+              let stashRoot else { return }
+        for name in ["profiles", "transcripts"] {
+            let dst = support.appendingPathComponent(name)
+            try? fm.removeItem(at: dst)
+            let src = stashRoot.appendingPathComponent(name)
+            if fm.fileExists(atPath: src.path) {
+                try? fm.moveItem(at: src, to: dst)
+            }
+        }
+        try? fm.removeItem(at: stashRoot)
+        self.stashRoot = nil
     }
 
     private func profilesDir() -> URL {

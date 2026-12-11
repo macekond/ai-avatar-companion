@@ -169,27 +169,32 @@ public final class NovaWebSocketServer: ObservableObject {
         ModelSpec(
             filename: "ggml-small.bin",
             urlString: "https://huggingface.co/ggerganov/whisper.cpp/resolve/main/ggml-small.bin",
-            minimumBytes: 430_000_000
+            minimumBytes: 430_000_000,
+            sha256: "1be3a9b2063867b937e64e2ec7483364a79917e157fa98c5d94b5c1fffea987b"
         ),
         ModelSpec(
             filename: "llm-qwen2.5-1.5b-instruct-q4_k_m.gguf",
             urlString: "https://huggingface.co/Qwen/Qwen2.5-1.5B-Instruct-GGUF/resolve/main/qwen2.5-1.5b-instruct-q4_k_m.gguf",
-            minimumBytes: 1_000_000_000
+            minimumBytes: 1_000_000_000,
+            sha256: "6a1a2eb6d15622bf3c96857206351ba97e1af16c30d7a74ee38970e434e9407e"
         ),
-        // TTS weights are optional: without espeak-ng-data / the open_jtalk
-        // dictionary the engines fall back to the system voice, and a failed
-        // download of these must not block speech-to-text and the LLM.
+        // TTS weights are optional. A failed download falls back to the
+        // system voice and does not block speech-to-text or the LLM.
+        // espeak-ng-data is not a download. The Xcode prebuild copies the
+        // directory produced by build-espeak-ng-ios.sh into the app bundle.
         ModelSpec(
             filename: "kokoro-v1.0.onnx",
             urlString: "https://github.com/thewh1teagle/kokoro-onnx/releases/download/model-files-v1.0/kokoro-v1.0.onnx",
             minimumBytes: 290_000_000,
-            required: false
+            required: false,
+            sha256: "7d5df8ecf7d4b1878015a32686053fd0eebe2bc377234608764cc0ef3636a6c5"
         ),
         ModelSpec(
             filename: "voices-v1.0.bin",
             urlString: "https://github.com/thewh1teagle/kokoro-onnx/releases/download/model-files-v1.0/voices-v1.0.bin",
             minimumBytes: 25_000_000,
-            required: false
+            required: false,
+            sha256: "bca610b8308e8d99f32e6fe4197e7ec01679264efed0cac9140fe9c29f1fbf7d"
         ),
         // ljspeech: trained on the public-domain LJSpeech dataset (per its
         // Hugging Face MODEL_CARD) — NOT fine-tuned from lessac, unlike
@@ -205,13 +210,25 @@ public final class NovaWebSocketServer: ObservableObject {
             filename: "piper-en.onnx",
             urlString: "https://huggingface.co/rhasspy/piper-voices/resolve/main/en/en_US/ljspeech/medium/en_US-ljspeech-medium.onnx",
             minimumBytes: 55_000_000,
-            required: false
+            required: false,
+            sha256: "6f52a751e2349abe7a76735eb09dc1875298c77ea2342ffd2fef79ff81b87f22"
         ),
         ModelSpec(
             filename: "piper-en.onnx.json",
             urlString: "https://huggingface.co/rhasspy/piper-voices/resolve/main/en/en_US/ljspeech/medium/en_US-ljspeech-medium.onnx.json",
             minimumBytes: 1_000,
-            required: false
+            required: false,
+            sha256: "141d612cc0a95ed7efc1ca936b845c2364967f2e9217c5dbfcf69fc4d6c65860"
+        ),
+        // UTF-8 naist-jdic from the same open_jtalk 1.11 release pyopenjtalk
+        // ships. Unpacked to models/openjtalk_dic (sys.dic at the top).
+        ModelSpec(
+            filename: "openjtalk_dic.tar.gz",
+            urlString: "https://github.com/r9y9/open_jtalk/releases/download/v1.11.1/open_jtalk_dic_utf_8-1.11.tar.gz",
+            minimumBytes: 20_000_000,
+            required: false,
+            sha256: "fe6ba0e43542cef98339abdffd903e062008ea170b04e7e2a35da805902f382a",
+            unpackDirectory: "openjtalk_dic"
         ),
     ]
     private var setupPhase = "ready"
@@ -318,65 +335,138 @@ public final class NovaWebSocketServer: ObservableObject {
     /// construction on the main actor stalled ping/receive handling long
     /// enough that a connected client's socket timed out and closed).
     private func loadAvailableEngines() async {
-        // Logs the memory footprint after each engine loads — Phase 0's
-        // riskiest open question is whether all engines coexist within a
-        // real device's memory budget (the LLM alone was flagged as
-        // "the single biggest memory risk in the app" in the port plan),
-        // so a running total here is exactly what a physical-device run
-        // needs to answer it.
-        if whisperEngine == nil, let modelPath = Self.modelPath("ggml-small.bin") {
-            whisperEngine = await Task.detached { try? WhisperEngine(modelPath: modelPath) }.value
-            Diagnostics.log("engine_loaded", ["engine": "whisper", "memory_mb": String(Diagnostics.memoryFootprintMB())])
+        // Whisper and the LLM stay resident. TTS for the other language is
+        // loaded on the first utterance of that language and dropped on a
+        // memory warning, so both acoustic models are not pinned at once.
+        if whisperEngine == nil {
+            await loadFileEngine("whisper", path: Self.modelPath("ggml-small.bin")) { path in
+                try? WhisperEngine(modelPath: path)
+            } assign: { whisperEngine = $0 }
         }
-        if llamaEngine == nil, let modelPath = Self.modelPath("llm-qwen2.5-1.5b-instruct-q4_k_m.gguf") {
-            llamaEngine = await Task.detached { try? LlamaEngine(modelPath: modelPath) }.value
-            Diagnostics.log("engine_loaded", ["engine": "llama", "memory_mb": String(Diagnostics.memoryFootprintMB())])
-        }
-        if morphemeAnalyzer is UnavailableMorphemeAnalyzer, let dictDir = Self.dictionaryDirectory() {
-            let loaded: OpenJTalkMorphemeAnalyzer? = await Task.detached {
-                try? OpenJTalkMorphemeAnalyzer(dictDir: dictDir)
-            }.value
-            if let loaded {
-                morphemeAnalyzer = loaded
-                Diagnostics.log("engine_loaded", ["engine": "openjtalk", "memory_mb": String(Diagnostics.memoryFootprintMB())])
-            }
-        }
-        if kokoroEngine == nil, let modelPath = Self.modelPath("kokoro-v1.0.onnx") {
-            kokoroEngine = await Task.detached { try? KokoroEngine(modelPath: modelPath) }.value
-            Diagnostics.log("engine_loaded", ["engine": "kokoro", "memory_mb": String(Diagnostics.memoryFootprintMB())])
-        }
-        if kokoroVoiceStore == nil, let voicesPath = Self.modelPath("voices-v1.0.bin") {
-            kokoroVoiceStore = await Task.detached {
-                (try? Data(contentsOf: URL(fileURLWithPath: voicesPath))).flatMap { try? KokoroVoiceStore(data: $0) }
-            }.value
-        }
-        if espeakPhonemizer == nil, let dataDir = Self.espeakDataDirectory() {
-            // Voice is set per-synthesis from the loaded PiperConfig's own
-            // `espeak.voice` field (see `speak(_:language:...)`) rather than
-            // here — different Piper voices specify different espeak voice
-            // names (e.g. ljspeech's config says "en", not "en-us").
-            espeakPhonemizer = await Task.detached { try? EspeakPhonemizer(dataDir: dataDir) }.value
-        }
-        if piperEngine == nil, let modelPath = Self.modelPath("piper-en.onnx") {
-            piperEngine = await Task.detached { try? PiperEngine(modelPath: modelPath) }.value
-            Diagnostics.log("engine_loaded", ["engine": "piper", "memory_mb": String(Diagnostics.memoryFootprintMB())])
-        }
-        if piperConfig == nil, let configPath = Self.modelPath("piper-en.onnx.json") {
-            piperConfig = await Task.detached {
-                (try? Data(contentsOf: URL(fileURLWithPath: configPath))).flatMap { try? PiperConfig(json: $0) }
-            }.value
+        if llamaEngine == nil {
+            await loadFileEngine("llama", path: Self.modelPath("llm-qwen2.5-1.5b-instruct-q4_k_m.gguf")) { path in
+                try? LlamaEngine(modelPath: path)
+            } assign: { llamaEngine = $0 }
         }
     }
 
-    /// espeak-ng's compiled dictionary/intonation data (Phase 9: not bundled
-    /// — see `build-espeak-ng-ios.sh`'s `build-apple/espeak-ng-data` output).
+    /// Drop Kokoro/Piper/espeak/open_jtalk. The next utterance reloads the
+    /// engine for its language. Whisper and the LLM stay; they are the
+    /// conversation and reloading them is the expensive part.
+    func reduceMemoryFootprint() {
+        kokoroEngine = nil
+        kokoroVoiceStore = nil
+        piperEngine = nil
+        piperConfig = nil
+        espeakPhonemizer = nil
+        morphemeAnalyzer = UnavailableMorphemeAnalyzer()
+        Diagnostics.log("memory_warning_released_tts", ["memory_mb": String(Diagnostics.memoryFootprintMB())])
+    }
+
+    private func ensureSpeechEngines(language: String) async {
+        if language == "ja" {
+            if morphemeAnalyzer is UnavailableMorphemeAnalyzer, let dictDir = Self.dictionaryDirectory() {
+                let loaded: OpenJTalkMorphemeAnalyzer? = await Task.detached {
+                    try? OpenJTalkMorphemeAnalyzer(dictDir: dictDir)
+                }.value
+                if let loaded {
+                    morphemeAnalyzer = loaded
+                    Diagnostics.log("engine_loaded", ["engine": "openjtalk", "memory_mb": String(Diagnostics.memoryFootprintMB())])
+                } else {
+                    Diagnostics.log("model_load_failed", ["engine": "openjtalk"])
+                    if let path = Self.dictionaryDirectory() {
+                        try? FileManager.default.removeItem(atPath: path)
+                    }
+                }
+            }
+            if kokoroEngine == nil {
+                await loadFileEngine("kokoro", path: Self.modelPath("kokoro-v1.0.onnx")) { path in
+                    try? KokoroEngine(modelPath: path)
+                } assign: { kokoroEngine = $0 }
+            }
+            if kokoroVoiceStore == nil, let voicesPath = Self.modelPath("voices-v1.0.bin") {
+                let store = await Task.detached {
+                    (try? Data(contentsOf: URL(fileURLWithPath: voicesPath))).flatMap { try? KokoroVoiceStore(data: $0) }
+                }.value
+                if let store {
+                    kokoroVoiceStore = store
+                } else {
+                    Diagnostics.log("model_load_failed", ["engine": "kokoro-voices"])
+                    try? FileManager.default.removeItem(atPath: voicesPath)
+                }
+            }
+        } else {
+            if espeakPhonemizer == nil, let dataDir = Self.espeakDataDirectory() {
+                espeakPhonemizer = await Task.detached { try? EspeakPhonemizer(dataDir: dataDir) }.value
+                if espeakPhonemizer != nil {
+                    Diagnostics.log("engine_loaded", ["engine": "espeak", "memory_mb": String(Diagnostics.memoryFootprintMB())])
+                }
+            }
+            if piperEngine == nil {
+                await loadFileEngine("piper", path: Self.modelPath("piper-en.onnx")) { path in
+                    try? PiperEngine(modelPath: path)
+                } assign: { piperEngine = $0 }
+            }
+            if piperConfig == nil, let configPath = Self.modelPath("piper-en.onnx.json") {
+                let config = await Task.detached {
+                    (try? Data(contentsOf: URL(fileURLWithPath: configPath))).flatMap { try? PiperConfig(json: $0) }
+                }.value
+                if let config {
+                    piperConfig = config
+                } else {
+                    Diagnostics.log("model_load_failed", ["engine": "piper-config"])
+                    try? FileManager.default.removeItem(atPath: configPath)
+                }
+            }
+        }
+    }
+
+    /// Load a file-backed engine off the main actor. A nil result deletes
+    /// the file so the next launch downloads it again instead of treating a
+    /// corrupt payload as already present.
+    private func loadFileEngine<T>(
+        _ name: String,
+        path: String?,
+        make: @escaping (String) -> T?,
+        assign: (T?) -> Void
+    ) async {
+        guard let path else { return }
+        let loaded = await Task.detached { make(path) }.value
+        if let loaded {
+            assign(loaded)
+            Diagnostics.log("engine_loaded", ["engine": name, "memory_mb": String(Diagnostics.memoryFootprintMB())])
+        } else {
+            Diagnostics.log("model_load_failed", ["engine": name])
+            try? FileManager.default.removeItem(atPath: path)
+            assign(nil)
+        }
+    }
+
+    /// espeak-ng's compiled dictionary. The bundle copy is produced by
+    /// `build-espeak-ng-ios.sh` and copied in by the Xcode prebuild. If that
+    /// copy has no `phondata` yet, a directory under Application Support is
+    /// used (the simulator checks placed it there).
     private static func espeakDataDirectory() -> String? {
+        let bundled = Bundle.main.url(forResource: "espeak-ng-data", withExtension: nil)?.path
+            ?? Bundle.main.resourceURL?.appendingPathComponent("espeak-ng-data").path
+        if let bundled, Self.isEspeakDataDirectory(bundled) {
+            return bundled
+        }
         guard let dir = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask).first else {
             return nil
         }
         let path = dir.appendingPathComponent("models/espeak-ng-data").path
+        return Self.isEspeakDataDirectory(path) ? path : nil
+    }
+
+    /// `phondata` is the compiled table espeak_Initialize reads. An empty
+    /// placeholder directory (the gitkeep before the prebuild copy) is not data.
+    private static func isEspeakDataDirectory(_ path: String) -> Bool {
         var isDirectory: ObjCBool = false
-        return FileManager.default.fileExists(atPath: path, isDirectory: &isDirectory) && isDirectory.boolValue ? path : nil
+        guard FileManager.default.fileExists(atPath: path, isDirectory: &isDirectory), isDirectory.boolValue else {
+            return false
+        }
+        return FileManager.default.fileExists(atPath: (path as NSString).appendingPathComponent("phondata"))
     }
 
     /// The compiled naist-jdic directory — not bundled in git (Phase 9: it's
@@ -1353,6 +1443,22 @@ public final class NovaWebSocketServer: ObservableObject {
         onFinish: @escaping () -> Void,
         shouldPlay: @escaping @MainActor () -> Bool = { true }
     ) {
+        Task { @MainActor in
+            await self.ensureSpeechEngines(language: language)
+            guard shouldPlay() else { onFinish(); return }
+            self.dispatchSpeech(
+                text, language: language, onAmplitude: onAmplitude, onFinish: onFinish, shouldPlay: shouldPlay
+            )
+        }
+    }
+
+    private func dispatchSpeech(
+        _ text: String,
+        language: String,
+        onAmplitude: @escaping (Double) -> Void,
+        onFinish: @escaping () -> Void,
+        shouldPlay: @escaping @MainActor () -> Bool
+    ) {
         if language == "ja", let kokoroEngine, let kokoroVoiceStore, !(morphemeAnalyzer is UnavailableMorphemeAnalyzer) {
             // Captured here (synchronously, still on the main actor) rather
             // than read inside the detached task — see japaneseReading's doc
@@ -1385,8 +1491,7 @@ public final class NovaWebSocketServer: ObservableObject {
             Task.detached { [weak self] in
                 guard let self else { return }
                 do {
-                    try espeakPhonemizer.setVoice(piperConfig.espeakVoice)
-                    let clauses = espeakPhonemizer.phonemize(text)
+                    let clauses = try espeakPhonemizer.phonemes(for: text, voice: piperConfig.espeakVoice)
                     let allPhonemes = clauses.map { $0.phonemes + $0.terminator }.joined()
                     let ids = PiperPhonemeIds.phonemesToIds(allPhonemes, idMap: piperConfig.phonemeIdMap)
                     // Phase 0 Spike 3's go/no-go: <300-500ms end-to-end for a

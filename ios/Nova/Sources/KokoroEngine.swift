@@ -25,6 +25,7 @@ final class KokoroEngine: @unchecked Sendable {
     private let env: OpaquePointer
     private let session: OpaquePointer
     private let memoryInfo: OpaquePointer
+    private let synthesizeLock = NSLock()
 
     /// `style` passed to `synthesize` is the voice's per-length style vector
     /// (`voices[name][tokenCount]` in the Python original) already sliced by
@@ -77,6 +78,8 @@ final class KokoroEngine: @unchecked Sendable {
     /// Runs inference for already-phonemized text. Returns raw float32
     /// samples at `KokoroEngine.sampleRate`.
     func synthesize(phonemes: String, style: [Float], speed: Float = 1.0) throws -> [Float] {
+        synthesizeLock.lock()
+        defer { synthesizeLock.unlock() }
         var tokens = KokoroTokenizer.wrapWithPadding(KokoroTokenizer.tokenize(phonemes)).map { Int64($0) }
         var styleCopy = style
         var speedCopy: [Float] = [speed]

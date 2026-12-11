@@ -14,6 +14,11 @@ import Foundation
 /// one `EspeakPhonemizer` may be initialized per process, mirroring piper's
 /// own module-level `_ESPEAK_PHONEMIZER` singleton + lock.
 final class EspeakPhonemizer: @unchecked Sendable {
+    /// espeak-ng keeps the current voice and its buffers in process-global
+    /// state. `phonemes(for:voice:)` holds this lock across set-voice and
+    /// phonemize so a second utterance cannot change the voice mid-call.
+    private let lock = NSLock()
+
     enum PhonemizerError: Error {
         case initializeFailed
         case setVoiceFailed(String)
@@ -33,10 +38,9 @@ final class EspeakPhonemizer: @unchecked Sendable {
     private static let clauseColon = 30 | clauseIntonationFullStop | clauseTypeClause
     private static let clauseSemicolon = 30 | clauseIntonationComma | clauseTypeClause
 
-    /// `dataDir` is espeak-ng's compiled dictionary/intonation data directory
-    /// (`build-apple/espeak-ng-data` from `build-espeak-ng-ios.sh`, not
-    /// bundled in git — Phase 9's on-demand download, same pattern as the
-    /// other models/dictionaries).
+    /// `dataDir` is the compiled `espeak-ng-data` directory from
+    /// `build-espeak-ng-ios.sh`, bundled into the app. espeak accepts that
+    /// directory itself, or a parent that contains `espeak-ng-data`.
     init(dataDir: String) throws {
         guard espeak_Initialize(AUDIO_OUTPUT_SYNCHRONOUS, 0, dataDir, 0) >= 0 else {
             throw PhonemizerError.initializeFailed
@@ -44,6 +48,21 @@ final class EspeakPhonemizer: @unchecked Sendable {
     }
 
     func setVoice(_ name: String) throws {
+        lock.lock()
+        defer { lock.unlock() }
+        try setVoiceUnlocked(name)
+    }
+
+    /// Set the voice and phonemize without releasing the espeak lock between
+    /// the two calls.
+    func phonemes(for text: String, voice: String) throws -> [Clause] {
+        lock.lock()
+        defer { lock.unlock() }
+        try setVoiceUnlocked(voice)
+        return phonemizeUnlocked(text)
+    }
+
+    private func setVoiceUnlocked(_ name: String) throws {
         guard espeak_SetVoiceByName(name) == EE_OK else {
             throw PhonemizerError.setVoiceFailed(name)
         }
@@ -60,6 +79,12 @@ final class EspeakPhonemizer: @unchecked Sendable {
     /// reads and advances `textPtr` to point at the remainder of the string,
     /// becoming `nil` once the whole input has been consumed.
     func phonemize(_ text: String) -> [Clause] {
+        lock.lock()
+        defer { lock.unlock() }
+        return phonemizeUnlocked(text)
+    }
+
+    private func phonemizeUnlocked(_ text: String) -> [Clause] {
         var clauses: [Clause] = []
         text.withCString { cText in
             var textPtr: UnsafeRawPointer? = UnsafeRawPointer(cText)
