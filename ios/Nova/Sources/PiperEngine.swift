@@ -18,6 +18,7 @@ final class PiperEngine: @unchecked Sendable {
     private let env: OpaquePointer
     private let session: OpaquePointer
     private let memoryInfo: OpaquePointer
+    private let synthesizeLock = NSLock()
 
     init(modelPath: String) throws {
         guard let apiBasePtr = OrtGetApiBase() else { throw EngineError.apiUnavailable }
@@ -62,6 +63,8 @@ final class PiperEngine: @unchecked Sendable {
     /// `PiperPhonemeIds.phonemesToIds`). Returns raw float32 samples at the
     /// voice config's sample rate (typically 22050Hz), unnormalized.
     func synthesize(phonemeIds: [Int], config: PiperConfig, speakerId: Int? = nil) throws -> [Float] {
+        synthesizeLock.lock()
+        defer { synthesizeLock.unlock() }
         var ids = phonemeIds.map { Int64($0) }
         var lengths: [Int64] = [Int64(ids.count)]
         var scales: [Float] = [config.noiseScale, config.lengthScale, config.noiseWScale]

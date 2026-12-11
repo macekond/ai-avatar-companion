@@ -256,6 +256,7 @@ public final class MemoryManager {
     public func save(_ memory: ChildMemory) {
         if deleted.contains(slug) { return }
         try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        excludeFromBackup(dir)
         var memory = memory
         memory.lastUpdated = todayString(Date())
         let encoder = JSONEncoder()
@@ -359,6 +360,18 @@ extension Data.WritingOptions {
         return [.atomic]
         #endif
     }
+}
+
+/// Keep a child's profiles, transcripts, and downloaded models out of
+/// device backups. The files stay on this phone; a reinstall downloads
+/// the models again.
+public func excludeFromBackup(_ url: URL) {
+    #if os(iOS)
+    var values = URLResourceValues()
+    values.isExcludedFromBackup = true
+    var copy = url
+    try? copy.setResourceValues(values)
+    #endif
 }
 
 private func protectProfileFile(_ url: URL) {

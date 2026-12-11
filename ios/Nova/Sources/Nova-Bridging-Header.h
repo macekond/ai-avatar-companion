@@ -3,6 +3,7 @@
 
 #import "LlamaBridge.h"
 #import "OpenJTalkBridge.h"
+#import "Gzip.h"
 #import <onnxruntime_c_api.h>
 #import <speak_lib.h>
 

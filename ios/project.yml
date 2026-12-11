@@ -16,6 +16,8 @@ targets:
         type: folder
         buildPhase: resources
       - path: Nova/Resources/Assets.xcassets
+      - path: Nova/Resources/PrivacyInfo.xcprivacy
+        buildPhase: resources
     dependencies:
       - package: NovaCore
         product: NovaCore
@@ -55,7 +57,11 @@ targets:
           # in Xcode's own build while the exact same project builds cleanly
           # from the command line. Prepend the common install locations.
           export PATH="$HOME/.local/bin:$HOME/.nvm/versions/node/$(ls "$HOME/.nvm/versions/node" 2>/dev/null | sort -V | tail -1)/bin:/opt/homebrew/bin:/usr/local/bin:$PATH"
-          npm --prefix "$SRCROOT/../ui" install
+          if [ -f "$SRCROOT/../ui/package-lock.json" ]; then
+            npm --prefix "$SRCROOT/../ui" ci
+          else
+            npm --prefix "$SRCROOT/../ui" install
+          fi
           # --base=./ (not the shared vite.config.js, which the desktop Tauri
           # build also uses): Vite's default absolute "/assets/..." paths
           # resolve against the filesystem root when index.html is loaded via

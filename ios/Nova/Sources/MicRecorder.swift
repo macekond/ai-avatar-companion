@@ -42,14 +42,22 @@ final class MicRecorder {
     private var configChangeObserver: NSObjectProtocol?
     private var interruptionObserver: NSObjectProtocol?
 
-    /// Starts the persistent tap for the session. Safe to call once; PTT
-    /// start/stop below control capture, not this.
+    /// The input tap is installed only while a push-to-talk turn is armed.
+    /// Leaving it installed for the whole session keeps the microphone
+    /// indicator on when nobody is talking. The engine itself stays up so
+    /// a later press does not reopen CoreAudio from scratch.
+    private var tapInstalled = false
+    private var wantsTap = false
+
+    /// Starts the audio session and the engine, without opening the mic tap.
     func start() throws {
-        try activateSessionAndInstallTap()
+        try activateSession()
+        engine.prepare()
+        try engine.start()
         observeAudioLifecycleNotifications()
     }
 
-    private func activateSessionAndInstallTap() throws {
+    private func activateSession() throws {
         let session = AVAudioSession.sharedInstance()
         // `.record` is capture-only and silently drops every TTS reply played
         // through the app's other `AVAudioEngine`s (KokoroPlayer, PiperEngine,
@@ -70,11 +78,6 @@ final class MicRecorder {
         // real tradeoff on the capture side.
         try session.setCategory(.playAndRecord, mode: .default, options: [.defaultToSpeaker])
         try session.setActive(true)
-
-        installTap()
-
-        engine.prepare()
-        try engine.start()
     }
 
     /// (Re)installs the tap using the input node's CURRENT format — shared by
@@ -92,6 +95,7 @@ final class MicRecorder {
         let converter = AVAudioConverter(from: inputFormat, to: targetFormat)
 
         inputNode.removeTap(onBus: 0)
+        tapInstalled = true
         inputNode.installTap(onBus: 0, bufferSize: 1024, format: inputFormat) { [weak self] buffer, _ in
             guard let self, let converter else { return }
             guard self.stateLock.withLock({ $0.isCapturing }) else { return }
@@ -155,7 +159,11 @@ final class MicRecorder {
     private func restartCapture(reason: String) {
         do {
             try AVAudioSession.sharedInstance().setActive(true)
-            installTap()
+            if wantsTap {
+                installTap()
+            } else {
+                removeTap()
+            }
             engine.prepare()
             try engine.start()
             Diagnostics.log("mic_restarted", ["reason": reason])
@@ -164,21 +172,30 @@ final class MicRecorder {
         }
     }
 
+    private func removeTap() {
+        guard tapInstalled else { return }
+        engine.inputNode.removeTap(onBus: 0)
+        tapInstalled = false
+    }
+
     func stop() {
         if let configChangeObserver { NotificationCenter.default.removeObserver(configChangeObserver) }
         if let interruptionObserver { NotificationCenter.default.removeObserver(interruptionObserver) }
         configChangeObserver = nil
         interruptionObserver = nil
-        engine.inputNode.removeTap(onBus: 0)
+        removeTap()
         engine.stop()
     }
 
     func pttStart() {
+        wantsTap = true
         // Defense in depth: the notification handlers above are the primary
         // fix, but if the engine is somehow still stopped when a PTT press
         // arrives, restart it here rather than silently capturing nothing.
         if !engine.isRunning {
             restartCapture(reason: "ptt_start_not_running")
+        } else if !tapInstalled {
+            installTap()
         }
         stateLock.withLock { state in
             state.samples.removeAll(keepingCapacity: true)
@@ -198,6 +215,8 @@ final class MicRecorder {
             state.sampleCount = 0
             return captured
         }
+        wantsTap = false
+        removeTap()
         return (STTConstants.hasEnoughAudio(sampleCount: count), samples)
     }
 }

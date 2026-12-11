@@ -14,6 +14,11 @@ import Foundation
 /// one `EspeakPhonemizer` may be initialized per process, mirroring piper's
 /// own module-level `_ESPEAK_PHONEMIZER` singleton + lock.
 final class EspeakPhonemizer: @unchecked Sendable {
+    /// espeak-ng keeps the current voice and its buffers in process-global
+    /// state. `phonemes(for:voice:)` holds this lock across set-voice and
+    /// phonemize so a second utterance cannot change the voice mid-call.
+    private let lock = NSLock()
+
     enum PhonemizerError: Error {
         case initializeFailed
         case setVoiceFailed(String)
@@ -44,6 +49,21 @@ final class EspeakPhonemizer: @unchecked Sendable {
     }
 
     func setVoice(_ name: String) throws {
+        lock.lock()
+        defer { lock.unlock() }
+        try setVoiceUnlocked(name)
+    }
+
+    /// Set the voice and phonemize without releasing the espeak lock between
+    /// the two calls.
+    func phonemes(for text: String, voice: String) throws -> [Clause] {
+        lock.lock()
+        defer { lock.unlock() }
+        try setVoiceUnlocked(voice)
+        return phonemizeUnlocked(text)
+    }
+
+    private func setVoiceUnlocked(_ name: String) throws {
         guard espeak_SetVoiceByName(name) == EE_OK else {
             throw PhonemizerError.setVoiceFailed(name)
         }
@@ -60,6 +80,12 @@ final class EspeakPhonemizer: @unchecked Sendable {
     /// reads and advances `textPtr` to point at the remainder of the string,
     /// becoming `nil` once the whole input has been consumed.
     func phonemize(_ text: String) -> [Clause] {
+        lock.lock()
+        defer { lock.unlock() }
+        return phonemizeUnlocked(text)
+    }
+
+    private func phonemizeUnlocked(_ text: String) -> [Clause] {
         var clauses: [Clause] = []
         text.withCString { cText in
             var textPtr: UnsafeRawPointer? = UnsafeRawPointer(cText)

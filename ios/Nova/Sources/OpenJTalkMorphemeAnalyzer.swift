@@ -15,6 +15,9 @@ final class OpenJTalkMorphemeAnalyzer: MorphemeAnalyzing, @unchecked Sendable {
     }
 
     private let handle: NovaOpenJTalkHandle
+    /// Furigana on the main actor and Kokoro synthesis off it both call
+    /// `analyze`. open_jtalk's mecab state is not reentrant.
+    private let analyzeLock = NSLock()
 
     /// `dictDir` is the compiled naist-jdic binary directory (matrix.bin,
     /// sys.dic, unk.dic, etc. — bundled in pyopenjtalk's wheel, not vendored
@@ -31,6 +34,8 @@ final class OpenJTalkMorphemeAnalyzer: MorphemeAnalyzing, @unchecked Sendable {
     }
 
     func analyze(_ text: String) throws -> [Morpheme] {
+        analyzeLock.lock()
+        defer { analyzeLock.unlock() }
         final class Box {
             var morphemes: [Morpheme] = []
         }

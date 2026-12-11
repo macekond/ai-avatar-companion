@@ -1,4 +1,5 @@
 import SwiftUI
+import UIKit
 import WebKit
 
 /// Hosts the existing three.js/VRM frontend (`ui/dist`, bundled into the app
@@ -23,6 +24,9 @@ struct ContentView: View {
                     // useful than a silently dead WebSocket.
                     assertionFailure("NovaWebSocketServer failed to start: \(error)")
                 }
+            }
+            .onReceive(NotificationCenter.default.publisher(for: UIApplication.didReceiveMemoryWarningNotification)) { _ in
+                server.reduceMemoryFootprint()
             }
     }
 }

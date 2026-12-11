@@ -13,12 +13,25 @@ public struct ModelSpec: Equatable {
     /// A failed download of a required file fails setup. Optional files
     /// (TTS weights the engine can fall back from) do not.
     public let required: Bool
+    /// Lowercase hex SHA-256 of the downloaded bytes. Nil skips the check.
+    public let sha256: String?
+    /// When set, the download is a `.tar.gz` unpacked into `models/<name>`.
+    public let unpackDirectory: String?
 
-    public init(filename: String, urlString: String, minimumBytes: Int64 = 1, required: Bool = true) {
+    public init(
+        filename: String,
+        urlString: String,
+        minimumBytes: Int64 = 1,
+        required: Bool = true,
+        sha256: String? = nil,
+        unpackDirectory: String? = nil
+    ) {
         self.filename = filename
         self.urlString = urlString
         self.minimumBytes = minimumBytes
         self.required = required
+        self.sha256 = sha256
+        self.unpackDirectory = unpackDirectory
     }
 
     public var url: URL? { URL(string: urlString) }

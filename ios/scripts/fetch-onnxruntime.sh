@@ -18,7 +18,10 @@ URL="https://download.onnxruntime.ai/pod-archive-onnxruntime-c-${VERSION}.zip"
 DEST="$(dirname "${BASH_SOURCE[0]}")/../../NativeCores/onnxruntime"
 
 mkdir -p "$DEST/build-apple"
-curl -sL "$URL" -o /tmp/onnxruntime-c.zip
+# -f so a 404 does not get saved and unzipped as if it were the xcframework.
+# As of 2026-12 the 1.20.0 pod-archive URL above returned 404; when Microsoft
+# publishes a working URL, pin its sha256 here before unzipping.
+curl -fL "$URL" -o /tmp/onnxruntime-c.zip
 unzip -oq /tmp/onnxruntime-c.zip -d /tmp/onnxruntime-c-extracted
 rm -rf "$DEST/build-apple/onnxruntime.xcframework"
 mv /tmp/onnxruntime-c-extracted/onnxruntime.xcframework "$DEST/build-apple/"
